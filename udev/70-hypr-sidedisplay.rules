@@ -1,0 +1,13 @@
+# hypr-sidedisplay: let the logged-in user switch Android devices into accessory
+# mode and talk to the resulting spacedesk viewer accessory (see usb_aoa.py).
+ACTION!="add|change", GOTO="sidedisplay_end"
+SUBSYSTEM!="usb", GOTO="sidedisplay_end"
+ENV{DEVTYPE}!="usb_device", GOTO="sidedisplay_end"
+
+# Android Open Accessory, with and without ADB/audio
+ATTR{idVendor}=="18d1", ATTR{idProduct}=="2d0[0-5]", TAG+="uaccess", GOTO="sidedisplay_end"
+
+# Android phones/tablets: MTP/PTP, MTP vendor class or ADB interface
+ENV{ID_USB_INTERFACES}=="*:060101:*|*:ffff00:*|*:ff4201:*", TAG+="uaccess"
+
+LABEL="sidedisplay_end"
