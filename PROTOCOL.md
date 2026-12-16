@@ -150,3 +150,16 @@ capturing the next frame caps the frame rate at 1 / (capture + round trip + deco
   sends header and payload as separate bulk transfers.
 * Over USB the viewer understands FRAMEBUFFER, AUDIO, PING, DISPLAY_SETTINGS, VISIBILITY and
   DISCONNECT from the server.
+
+## 7. iOS viewer over USB (usbmuxd)
+
+* In USB mode the spacedesk iOS viewer listens on TCP port **2345** of the device. The host
+  reaches it through `usbmuxd` (a `Connect` request with `PortNumber` 2345 in network byte
+  order).
+* As soon as the connection is open, the viewer sends IDENTIFICATION with the 334-byte payload
+  (OS type 4). From then on the stream is the same as over TCP 28252.
+* The viewer stops listening after the host closes the connection; the user has to connect
+  again in the app.
+* The viewer acknowledges every FRAMEBUFFER message. When a frame is split into several MJPEG
+  rectangles it renders and acknowledges each one separately, which is much slower than one
+  rectangle per frame.
