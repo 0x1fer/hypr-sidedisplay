@@ -750,6 +750,8 @@ def main():
     p.add_argument("--codec", choices=["auto", "mjpeg", "h264"], default="auto",
                    help="auto follows the viewer's compression setting (default)")
     p.add_argument("--no-usb", action="store_true", help="do not accept viewers over USB")
+    p.add_argument("--no-ios-usb", action="store_true",
+                   help="do not connect to iPad/iPhone viewers over USB (usbmuxd)")
     p.add_argument("--full-frames", action="store_true",
                    help="always send whole frames instead of damaged rectangles")
     p.add_argument("--no-discovery", action="store_true", help="do not answer UDP discovery")
@@ -792,6 +794,10 @@ def main():
             usb_aoa.UsbWatcher(start_session, stop).start()
         except OSError as e:
             log.warning("USB support disabled: %s", e)
+
+    if not args.no_ios_usb:
+        import ios_usb
+        ios_usb.IosUsbWatcher(start_session, stop).start()
 
     def terminate(*_):
         stop.set()
