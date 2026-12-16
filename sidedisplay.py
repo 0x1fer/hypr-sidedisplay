@@ -298,19 +298,27 @@ class Capturer:
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 
     def grab(self, full):
-        """Returns (data, out_w, out_h, x, y, w, h); data is b'' on capture failure.
+        """Return a list of (data, out_w, out_h, x, y, w, h) parts.
 
-        full: JPEG encodes the whole output, H.264 emits an IDR frame."""
+        A capture failure returns one part with empty data.
+        full: JPEG encodes the whole output, H.264 emits an IDR frame.
+        """
         self.proc.stdin.write(b"F" if full else b"D")
         self.proc.stdin.flush()
-        hdr = self.proc.stdout.read(32)
-        if len(hdr) != 32:
-            raise EOFError("sdcap exited")
-        magic, length, ow, oh, x, y, w, h = struct.unpack("<8I", hdr)
-        if magic != 0x46434453:
-            raise EOFError("sdcap protocol error")
-        jpeg = self.proc.stdout.read(length) if length else b""
-        return jpeg, ow, oh, x, y, w, h
+        parts = []
+        while True:
+            hdr = self.proc.stdout.read(32)
+            if len(hdr) != 32:
+                raise EOFError("sdcap exited")
+            magic, length, ow, oh, x, y, w, h = struct.unpack("<4s7I", hdr)
+            if magic not in (b"SDCP", b"SDCF") or (not length and (parts or magic != b"SDCF")):
+                raise EOFError("sdcap protocol error")
+            data = self.proc.stdout.read(length)
+            if len(data) != length:
+                raise EOFError("sdcap exited during frame")
+            parts.append((data, ow, oh, x, y, w, h))
+            if magic == b"SDCF":
+                return parts
 
     def close(self):
         if self.proc.poll() is None:
@@ -526,14 +534,15 @@ class Session:
         params = (width, height, quality, subsampling, fps, codec)
 
         if self.monitor is None:
-            self.monitor = VirtualMonitor(self.monitor_name, width, height, fps,
+            self.monitor = VirtualMonitor(self.monitor_name, width, height, a.refresh or fps,
                                           a.position, a.scale)
             self.touch = TouchScreen(self.touch_name)
             self.keyboard = Keyboard(self.keyboard_name)
             time.sleep(0.3)  # let Hyprland pick up the new input device
             self.monitor.bind_device(self.touch_name)
         elif params != self.stream_params:
-            self.monitor.width, self.monitor.height, self.monitor.fps = width, height, fps
+            self.monitor.width, self.monitor.height = width, height
+            self.monitor.fps = a.refresh or fps
             self.monitor.apply()
 
         if params != self.stream_params:
@@ -554,18 +563,39 @@ class Session:
         log.info("streaming %s %dx%d @%dfps, %s quality %d", self.monitor_name, width, height,
                  fps, "H.264" if codec == "h264" else "MJPEG", quality)
 
+    def retune(self, codec, quality, subsampling):
+        """Swap codec/quality on a live session (SIGUSR1 + tune file)."""
+        if not self.stream_params:
+            return
+        w, h, _q, _ss, fps, _c = self.stream_params
+        self.stream_params = (w, h, quality, subsampling, fps, codec)
+        new = Capturer(self.monitor_name, quality, subsampling,
+                       "h264" if codec == "h264" else "jpeg")
+        with self.flow:
+            if self.closed:
+                new.close()
+                return
+            old, self.capturer = self.capturer, new
+        if old:
+            old.close()
+        self.need_full.set()
+        log.info("retuned %s: %s quality %d subsampling %d", self.monitor_name, codec, quality,
+                 subsampling)
+
     # ---- streaming ----
     def stream_loop(self):
         n_frames = n_bytes = n_timeouts = 0
+        last_part_count = 1
         t_stat = time.monotonic()
         try:
             while not self.stop.is_set():
                 self.playing.wait()
-                # Flow control: the viewer acknowledges every rendered frame. Keep up to
-                # --window frames in flight so capture overlaps network and decoding.
+                # The viewer acknowledges each part. Scale the window by the last frame's
+                # part count so capture can overlap network and decoding.
                 with self.flow:
                     if not self.flow.wait_for(
-                            lambda: len(self.sent_times) < self.args.window or self.stop.is_set(),
+                            lambda: (len(self.sent_times) < self.args.window * max(1, last_part_count)
+                                     or self.stop.is_set()),
                             timeout=1.0):
                         n_timeouts += 1
                         log.debug("no frame ack within 1s, resetting flow control")
@@ -579,7 +609,7 @@ class Session:
                 self.need_full.clear()
                 t0 = time.monotonic()
                 try:
-                    jpeg, ow, oh, x, y, w, h = cap.grab(full)
+                    parts = cap.grab(full)
                 except (EOFError, ValueError, OSError):
                     if cap is not self.capturer or self.stop.is_set():
                         continue  # capturer replaced or session closing
@@ -593,17 +623,18 @@ class Session:
                 if cap is not self.capturer:
                     self.need_full.set()
                     continue
-                if not jpeg:
+                if not parts[0][0]:
                     time.sleep(0.05)
                     self.need_full.set()
                     continue
-                with self.flow:
-                    self.sent_times.append(time.monotonic())
-                self.send_frame(jpeg, ow, oh, x, y, w, h,
-                                COMPRESSION_H264 if h264 else COMPRESSION_MJPEG,
-                                quality, subsampling)
+                last_part_count = len(parts)
+                compression = COMPRESSION_H264 if h264 else COMPRESSION_MJPEG
+                for data, ow, oh, x, y, w, h in parts:
+                    with self.flow:
+                        self.sent_times.append(time.monotonic())
+                    self.send_frame(data, ow, oh, x, y, w, h, compression, quality, subsampling)
+                    n_bytes += len(data)
                 n_frames += 1
-                n_bytes += len(jpeg)
                 now = time.monotonic()
                 if now - t_stat >= 5:
                     with self.flow:
@@ -745,6 +776,9 @@ def main():
     p.add_argument("--subsampling", type=int, choices=range(6),
                    help="0=4:4:4 1=4:2:2 2=4:2:0 (default: viewer setting)")
     p.add_argument("--fps", type=int, help="frame rate cap (default: viewer setting)")
+    p.add_argument("--refresh", type=int,
+                   help="refresh rate of the virtual monitor (default: the frame rate); a higher "
+                        "rate than --fps gives the capture a fresh frame at every send")
     p.add_argument("--window", type=int, default=3,
                    help="frames sent ahead of the viewer's acknowledgements (default 3)")
     p.add_argument("--codec", choices=["auto", "mjpeg", "h264"], default="auto",
@@ -757,6 +791,8 @@ def main():
     p.add_argument("--no-discovery", action="store_true", help="do not answer UDP discovery")
     p.add_argument("-v", "--verbose", action="store_true")
     args = p.parse_args()
+    if args.refresh is not None and not 1 <= args.refresh <= 360:
+        p.error("--refresh must be between 1 and 360")
 
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
@@ -799,6 +835,30 @@ def main():
         import ios_usb
         ios_usb.IosUsbWatcher(start_session, stop).start()
 
+    retune_requested = threading.Event()
+
+    def apply_retune():
+        path = os.path.expanduser("~/.cache/hypr-sidedisplay/tune.json")
+        try:
+            with open(path) as f:
+                t = json.load(f)
+            if "window" in t:
+                args.window = max(1, int(t["window"]))
+                log.info("flow-control window set to %d", args.window)
+            if t.get("window_only"):
+                return
+            with sessions_lock:
+                live = [s for s in sessions if not s.closed]
+            for s in live:
+                s.retune(t.get("codec", "mjpeg"), int(t.get("quality", 90)),
+                         int(t.get("subsampling", 0)))
+        except (OSError, ValueError) as e:
+            log.warning("retune failed: %s", e)
+
+    # The handler only sets a flag: running retune here could deadlock on
+    # sessions_lock if the signal arrives while the main thread holds it.
+    signal.signal(signal.SIGUSR1, lambda *_: retune_requested.set())
+
     def terminate(*_):
         stop.set()
         raise KeyboardInterrupt
@@ -806,6 +866,9 @@ def main():
     signal.signal(signal.SIGTERM, terminate)
     try:
         while True:
+            if retune_requested.is_set():
+                retune_requested.clear()
+                apply_retune()
             r, _, _ = select.select([srv], [], [], 1.0)
             if not r:
                 continue
