@@ -50,7 +50,7 @@ class Gate(Case):
             self.assertIsNotNone(htype)
             missing.discard(htype)
         self.assertEqual(self.hypr.count("output", "create"), 1)
-        self.assertEqual(len(FakeUInput.instances), 2)
+        self.assertEqual(len(FakeUInput.instances), 3)
 
     def test_input_before_approval_is_never_applied(self):
         v = self.viewer()

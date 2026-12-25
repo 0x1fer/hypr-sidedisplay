@@ -15,7 +15,7 @@ Android viewer  ── UDP 28252 discovery ──▶  sidedisplay.py
                 ── TCP 28252 ────────────▶   ├─ hyprctl: headless output SIDEDISPLAY-n
                 ══ USB (AOA) ════════════▶   ├─ sdcap: wlr-screencopy → JPEG / H.264
                 ◀─ MJPEG / H.264 frames ──   ├─ usb_aoa.py: Android Open Accessory (libusb)
-                ── touch / keyboard ─────▶   └─ uinput: virtual touchscreen + keyboard
+                ── touch / pen / keys ───▶   └─ uinput: virtual touchscreen, pen + keyboard
 ```
 
 * When the viewer connects, a headless Hyprland output with the device's resolution is
@@ -29,6 +29,7 @@ Android viewer  ── UDP 28252 discovery ──▶  sidedisplay.py
   and confirm the "open with spacedesk" prompt on the device.
 * Multi-touch is mapped to the virtual output, the device's keyboard works (Unicode text
   goes through `wtype`), and rotating the device rotates the output.
+* A pen acts as a graphics tablet, with pressure and a cursor that follows it while it hovers.
 
 The wire format is described in [PROTOCOL.md](PROTOCOL.md).
 
@@ -56,7 +57,7 @@ make
 ```
 
 Install the udev rule. It gives the logged-in user access to `/dev/uinput` (touch and
-keyboard input), to Android devices and to the accessory they turn into:
+pen and keyboard input), to Android devices and to the accessory they turn into:
 
 ```bash
 sudo install -m644 udev/70-hypr-sidedisplay.rules /etc/udev/rules.d/
@@ -101,6 +102,8 @@ Options:
 --no-discovery          do not answer discovery broadcasts
 --approval ask          ask | remember | off: confirm network devices (see Security)
 --view-only             show the screen only; ignore touch, pen and keyboard
+--pen tablet            tablet | touch: the pen draws with pressure and hover, or acts
+                        as a finger
 --port 28252            TCP port (the app expects 28252; useful for testing)
 -v                      verbose log, with fps / size / latency statistics every 5 s
 ```
@@ -207,7 +210,11 @@ about behaviour with a real compositor or device.
 
 * The app's encrypted (password) mode is not supported; the server announces itself as
   unencrypted.
-* No audio, and no pen pressure or hover (the pen acts as a finger).
+* No audio.
+* The pen has pressure and hover, but no tilt, buttons or eraser: the app does not send them.
+* Being a tablet pen, it no longer scrolls when dragged. Hyprland passes its contact only to
+  applications with tablet support; in others (e.g. foot) the pen only moves the cursor, so
+  click with a finger. `--pen touch` makes the pen a finger again.
 * Hyprland only: outputs are created with `hyprctl` and captured with wlr-screencopy.
 
 ## License

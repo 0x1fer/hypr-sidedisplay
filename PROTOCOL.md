@@ -132,7 +132,12 @@ capturing the next frame caps the frame rate at 1 / (capture + round trip + deco
   single-touch mode 2 down, 0 move, 4 up. Coordinates are already rotated into the
   orientation of the server's framebuffer.
 * PEN: 8 view width, 12 view height, 16 f32 x, 20 f32 y, 32 f32 pressure,
-  36 u8 in contact, 39 u8 hover.
+  36 u8 in contact, 39 u8 hover. x and y arrive rounded to whole numbers; pressure is 0 to 1
+  and may slightly exceed 1. The touch-down and every move have in contact = 1 and a pressure,
+  the lift has in contact = 0 and hover = 0. A hovering pen sends hover = 1, in contact = 0 and
+  pressure 0, also just before it touches down. Entering, moving and leaving hover look the
+  same, so the pen moving away is not announced. A cancelled contact may arrive with in
+  contact = 1 and no lift after it. Buttons, eraser and tilt are not sent.
 * MOUSE: 20 flags (8 or 16).
 * ROTATION: offset 8 = 1 normal, 2 90°, 3 180°, 4 270°.
 * EVT_DISPLAY_SETTINGS: offset 8 = 1 pause, 2 play.

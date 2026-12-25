@@ -9,7 +9,7 @@ A display server compatible with the spacedesk Android viewer app:
     before a newly plugged in Android device is switched into accessory mode,
   * creates a headless Hyprland output with the viewer's resolution,
   * streams it as MJPEG or H.264 (captured and encoded by the sdcap helper),
-  * injects the viewer's touch and keyboard events through uinput.
+  * injects the viewer's touch, pen and keyboard events through uinput.
 
 See PROTOCOL.md for the wire format.
 """
@@ -97,6 +97,7 @@ PROBE_INTERVAL = 2.0     # full frames sent to a viewer that stopped acknowledgi
 SILENCE_TIMEOUT = 30.0   # no byte from a TCP viewer that used to answer pings
 WATCH_INTERVAL = 0.1
 INPUT_SETTLE = 0.3
+PEN_PROXIMITY_TIMEOUT = 0.5  # a pen that is not touching and sends nothing has left
 RESTART_WINDOW = 30.0    # more than MAX_RESTARTS capture helper deaths in it end the session
 MAX_RESTARTS = 3
 SHAPE_RETRY_DELAY = 0.1  # before a new capturer if frames still have the old orientation
@@ -159,8 +160,10 @@ def clean_text(text, limit=40):
 
 EV_SYN, EV_KEY, EV_ABS = 0x00, 0x01, 0x03
 SYN_REPORT = 0
+BTN_TOOL_PEN = 0x140
 BTN_TOUCH = 0x14A
 ABS_X, ABS_Y = 0x00, 0x01
+ABS_PRESSURE = 0x18
 ABS_MT_SLOT = 0x2F
 ABS_MT_POSITION_X = 0x35
 ABS_MT_POSITION_Y = 0x36
@@ -174,22 +177,29 @@ UI_SET_ABSBIT = 0x40045567
 UI_SET_PROPBIT = 0x4004556E
 UI_DEV_CREATE = 0x5501
 UI_DEV_DESTROY = 0x5502
+UI_DEV_SETUP = 0x405C5503
+UI_ABS_SETUP = 0x401C5504
 
 ABS_MAX = 32767
 MAX_SLOTS = 10
+PRESSURE_MAX = 4095
+# libinput takes the tip to be down from about 5 % of the pressure range on.
+PRESSURE_FLOOR = PRESSURE_MAX * 8 // 100
+PIXELS_PER_MM = 10  # assumed, to give the pen tablet a physical size
 
 
 class UInputDevice:
-    def __init__(self, name, keys=(), abs_axes=(), props=()):
+    def __init__(self, name, keys=(), abs_axes=(), props=(), resolution=None):
+        """resolution: {axis: units per mm}; libinput needs it to accept a tablet."""
         self.fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
         try:
-            self._setup(name, keys, abs_axes, props)
+            self._setup(name, keys, abs_axes, props, resolution)
         except BaseException:
             os.close(self.fd)
             raise
         self.lock = threading.Lock()
 
-    def _setup(self, name, keys, abs_axes, props):
+    def _setup(self, name, keys, abs_axes, props, resolution):
         fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_SYN)
         if keys:
             fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_KEY)
@@ -203,10 +213,16 @@ class UInputDevice:
                 absmax[axis] = maximum
         for p in props:
             fcntl.ioctl(self.fd, UI_SET_PROPBIT, p)
-        # struct uinput_user_dev (legacy setup interface)
-        dev = struct.pack("<80sHHHHi", name.encode()[:79], BUS_VIRTUAL, 0x5344, 0x0001, 1, 0)
-        dev += struct.pack("<64i", *absmax) + bytes(64 * 4 * 3)
-        os.write(self.fd, dev)
+        if resolution:  # struct uinput_setup and uinput_abs_setup
+            fcntl.ioctl(self.fd, UI_DEV_SETUP, struct.pack(
+                "<HHHH80sI", BUS_VIRTUAL, 0x5344, 0x0001, 1, name.encode()[:79], 0))
+            for axis, maximum in abs_axes:
+                fcntl.ioctl(self.fd, UI_ABS_SETUP, struct.pack(
+                    "<H2x6i", axis, 0, 0, maximum, 0, 0, resolution.get(axis, 0)))
+        else:  # struct uinput_user_dev (legacy setup interface)
+            dev = struct.pack("<80sHHHHi", name.encode()[:79], BUS_VIRTUAL, 0x5344, 0x0001, 1, 0)
+            dev += struct.pack("<64i", *absmax) + bytes(64 * 4 * 3)
+            os.write(self.fd, dev)
         fcntl.ioctl(self.fd, UI_DEV_CREATE)
 
     def emit(self, events):
@@ -265,6 +281,108 @@ class TouchScreen:
         if self.active:
             self.update({})
         self.dev.close()
+
+
+class Pen:
+    """Graphics tablet pen with pressure and hover, fed from the viewer's pen packets.
+
+    The viewer does not tell when the pen leaves, so one worker thread takes it out of
+    range once it is not touching and nothing has arrived for a while."""
+
+    def __init__(self, name, width, height):
+        # Before the device is opened: a failure here must not leak its descriptor.
+        self.cond = threading.Condition()  # guards the state below and writes to the device
+        self.worker = threading.Thread(target=self.run, daemon=True)
+        self.dev = UInputDevice(
+            name,
+            keys=[BTN_TOOL_PEN, BTN_TOUCH],
+            abs_axes=[(ABS_X, ABS_MAX), (ABS_Y, ABS_MAX), (ABS_PRESSURE, PRESSURE_MAX)],
+            props=[INPUT_PROP_DIRECT],
+            resolution={ABS_X: max(1, ABS_MAX * PIXELS_PER_MM // width),
+                        ABS_Y: max(1, ABS_MAX * PIXELS_PER_MM // height)},
+        )
+        self.near = False     # in range
+        self.down = False     # tip on the surface
+        self.deadline = None  # when to leave the range; None while down or out of range
+        self.closed = False
+        self.failed = False   # a write error has been reported
+        try:
+            self.worker.start()
+        except BaseException:
+            self.dev.close()
+            raise
+
+    def update(self, x, y, pressure, contact):
+        """x, y: 0..ABS_MAX; pressure: 0..1, ignored unless in contact."""
+        at = [(EV_ABS, ABS_X, x), (EV_ABS, ABS_Y, y)]
+        value = 0
+        if contact:
+            pressure = max(0.0, min(1.0, pressure)) if math.isfinite(pressure) else 0.0
+            value = PRESSURE_FLOOR + round(pressure * (PRESSURE_MAX - PRESSURE_FLOOR))
+        with self.cond:
+            if self.closed:
+                return
+            if not self.near:
+                # A frame of its own: libinput takes pressure on entering for sensor wear.
+                self.near = self._emit(
+                    [(EV_KEY, BTN_TOOL_PEN, 1), *at, (EV_ABS, ABS_PRESSURE, 0)])
+            if self._emit([*at, (EV_ABS, ABS_PRESSURE, value),
+                           (EV_KEY, BTN_TOUCH, 1 if contact else 0)]):
+                self.down = bool(contact)
+            idle = self.deadline is None
+            # No deadline in contact: a pen resting on the surface sends nothing.
+            self.deadline = None if contact else time.monotonic() + PEN_PROXIMITY_TIMEOUT
+            if idle and not contact:
+                self.cond.notify()  # otherwise the worker wakes in time by itself
+
+    def release(self):
+        """Lift the tip and leave the range."""
+        with self.cond:
+            if not self.closed:
+                self._leave()
+
+    def _emit(self, events):
+        """False if the write failed; only the first failure is logged. The caller holds cond."""
+        try:
+            self.dev.emit(events)
+        except OSError as e:
+            if not self.failed:
+                self.failed = True
+                log.warning("pen input failed: %s", e)
+            return False
+        return True
+
+    def _leave(self):
+        """The caller holds cond."""
+        self.deadline = None
+        if self.down:
+            self._emit([(EV_ABS, ABS_PRESSURE, 0), (EV_KEY, BTN_TOUCH, 0)])
+            self.down = False
+        if self.near:
+            self._emit([(EV_KEY, BTN_TOOL_PEN, 0)])
+            self.near = False
+
+    def run(self):
+        with self.cond:
+            while not self.closed:
+                left = None if self.deadline is None else self.deadline - time.monotonic()
+                if left is None or left > 0:
+                    self.cond.wait(left)
+                    continue
+                self._leave()
+
+    def close(self):
+        with self.cond:
+            if self.closed:
+                return
+            self.closed = True  # the worker writes nothing any more
+            self.cond.notify_all()
+        self.worker.join(1.0)
+        try:
+            with self.cond:
+                self._leave()
+        finally:
+            self.dev.close()
 
 
 # Android KeyEvent keycode -> Linux input keycode.
@@ -920,9 +1038,10 @@ class Session:
         self.need_full.set()
         self.monitor = None
         self.touch = None
+        self.pen = None         # only with --pen tablet
         self.keyboard = None
         self.touch_mode = None
-        self.monitor_name = self.touch_name = self.keyboard_name = None
+        self.monitor_name = self.touch_name = self.pen_name = self.keyboard_name = None
         self.output = None      # name of the output that still has to be removed
         self.monitor_lock = threading.Lock()
         # Only the stream thread creates, replaces and closes the capturer (and close()).
@@ -1130,6 +1249,8 @@ class Session:
             log.info("viewer stream state: %s", "pause" if value == STREAM_PAUSE else "play")
             if value == STREAM_PAUSE:
                 self.playing.clear()
+                if self.pen:
+                    self.pen.release()
             else:
                 self.request_full_frame(stale=True)
                 with self.flow:
@@ -1279,6 +1400,7 @@ class Session:
         n = free_monitor_index()
         self.monitor_name = f"SIDEDISPLAY-{n}"
         self.touch_name = f"sidedisplay-touch-{n}"
+        self.pen_name = f"sidedisplay-pen-{n}"
         self.keyboard_name = f"sidedisplay-keyboard-{n}"
         self.output = self.monitor_name
         try:
@@ -1291,8 +1413,12 @@ class Session:
             if not a.view_only:
                 self.touch = TouchScreen(self.touch_name)
                 self.keyboard = Keyboard(self.keyboard_name)
-                time.sleep(INPUT_SETTLE)  # let Hyprland pick up the new input device
+                if a.pen == "tablet":
+                    self.pen = Pen(self.pen_name, width, height)
+                time.sleep(INPUT_SETTLE)  # let Hyprland pick up the new input devices
                 self.monitor.bind_device(self.touch_name)
+                if self.pen:
+                    self.monitor.bind_device(self.pen_name)
             # Before the stream starts, so that an early pause holds back the first frame.
             for htype, value in self.early_state.items():
                 self.apply_viewer_state(htype, value)
@@ -1598,28 +1724,32 @@ class Session:
         self.touch.update({p: at for p, at in contacts.items() if p not in lifted})
 
     def on_pen(self, hdr):
-        if not self.touch:
+        pen, touch = self.pen, self.touch
+        if not (pen or touch):
             return
+        if pen and not self.playing.is_set():
+            return  # a late contact would leave the pen pressed after the release on pause
         px, py = struct.unpack_from("<ff", hdr, 16)
         vw, vh = struct.unpack_from("<ii", hdr, 8)
         in_contact = hdr[36]
         log.debug("pen %.0f,%.0f of %dx%d contact %d", px, py, vw, vh, in_contact)
         if vw <= 0 or vh <= 0 or not (math.isfinite(px) and math.isfinite(py)):
             return
-        if in_contact:
-            self.touch.update({0: (max(0, min(ABS_MAX, int(px * ABS_MAX / vw))),
-                                   max(0, min(ABS_MAX, int(py * ABS_MAX / vh))))})
-        else:
-            self.touch.update({})
+        x = max(0, min(ABS_MAX, int(px * ABS_MAX / vw)))
+        y = max(0, min(ABS_MAX, int(py * ABS_MAX / vh)))
+        if pen:  # a hover packet and a lift are alike here: not in contact
+            pen.update(x, y, struct.unpack_from("<f", hdr, 32)[0], in_contact)
+        else:    # --pen touch: the pen is a finger
+            touch.update({0: (x, y)} if in_contact else {})
 
     # ---- teardown ----
     def shutdown_socket(self):
         self.transport.shutdown()
 
     def remove_devices(self):
-        touch, keyboard = self.touch, self.keyboard
-        self.touch = self.keyboard = None
-        for obj in (touch, keyboard):
+        touch, pen, keyboard = self.touch, self.pen, self.keyboard
+        self.touch = self.pen = self.keyboard = None
+        for obj in (touch, pen, keyboard):
             if obj:
                 try:
                     obj.close()
@@ -1777,6 +1907,9 @@ def parse_args(argv=None):
                         "device, or never")
     p.add_argument("--view-only", action="store_true",
                    help="ignore touch, pen and keyboard input from viewers")
+    p.add_argument("--pen", choices=["tablet", "touch"], default="tablet",
+                   help="the pen is a drawing tablet with pressure and hover (default), or acts "
+                        "as a finger")
     p.add_argument("-v", "--verbose", action="store_true")
     return p.parse_args(argv)
 

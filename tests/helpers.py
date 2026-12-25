@@ -33,7 +33,7 @@ def wait_until(predicate, timeout=3.0, what="condition"):
 def make_args(**overrides):
     values = dict(approval="ask", view_only=False, quality=None, subsampling=None, fps=None,
                   window=3, codec="auto", full_frames=False, position="auto-right", scale=1.0,
-                  jpeg_parts=4)
+                  jpeg_parts=4, pen="tablet")
     values.update(overrides)
     return argparse.Namespace(**values)
 

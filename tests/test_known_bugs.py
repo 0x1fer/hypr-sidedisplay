@@ -151,7 +151,7 @@ class KnownBugs(Case):
 
     def test_s11_pen_with_non_finite_coordinates(self):
         session = self.session(FakeTransport(trusted=True))
-        session.touch = mock.Mock()
+        session.pen = mock.Mock()
         for value in (float("nan"), float("inf")):
             hdr = sd.header(sd.T_INPUT_PEN)
             sd.struct.pack_into("<ii", hdr, 8, 800, 600)
@@ -161,7 +161,7 @@ class KnownBugs(Case):
                 session.on_pen(hdr)
             except (ValueError, OverflowError) as e:
                 self.fail(f"on_pen raised {e!r}")
-        session.touch.update.assert_not_called()
+        session.pen.update.assert_not_called()
 
 
 if __name__ == "__main__":
