@@ -17,16 +17,23 @@
 
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
 #include <libavcodec/avcodec.h>
+#include <libavutil/buffer.h>
 #include <libavutil/opt.h>
 #include <libswscale/swscale.h>
 #include <turbojpeg.h>
@@ -40,6 +47,9 @@
 #define DRM_FORMAT_ARGB8888 0x34325241u
 #define DRM_FORMAT_XBGR8888 0x34324258u
 #define DRM_FORMAT_ABGR8888 0x34324241u
+#define CAPTURE_IDLE_MS 100
+#define CAPTURE_RETRY_MS 50
+#define QUIT_GRACE_MS 100
 
 struct output {
 	struct wl_output *wl;
@@ -53,22 +63,38 @@ static struct zwlr_screencopy_manager_v1 *manager;
 static uint32_t manager_version;
 static struct output *outputs;
 
-static struct {
+struct rect {
+	int32_t x0, y0, x1, y1;
+};
+
+struct buffer {
 	struct wl_buffer *wl;
-	void *data;
+	uint8_t *data;
 	size_t size;
 	uint32_t format, width, height, stride;
-} buffer;
+	bool y_invert;
+	struct rect damage; /* union in buffer rows, exclusive bounds */
+	bool busy, codec_busy; /* guarded by capture_lock */
+};
+
+/* One slot each for the compositor, newest frame, encoder and last emission. */
+static struct buffer buffers[4];
+static pthread_mutex_t capture_lock = PTHREAD_MUTEX_INITIALIZER;
+static int capture_wake, main_wake;
+static struct {
+	struct buffer *latest;
+	bool stop, pending, failed;
+	uint32_t failed_width, failed_height;
+	uint64_t generation; /* a new generation starts with a plain copy */
+	double active_until;
+} capture;
 
 static struct {
-	bool have_shm, done, ready, failed, y_invert, use_damage;
+	struct buffer *slot;
+	bool have_shm, ready, failed, y_invert, use_damage, have_damage;
 	uint32_t format, width, height, stride;
-	int32_t dx0, dy0, dx1, dy1; /* damage union, exclusive bounds */
-	bool have_damage;
+	struct rect damage;
 } frame_state;
-
-static uint8_t *prev;      /* copy of the last emitted frame, same layout as buffer */
-static size_t prev_size;
 
 static tjhandle tj;
 static bool debug_timing;
@@ -100,6 +126,27 @@ static void die(const char *msg)
 {
 	fprintf(stderr, "sdcap: %s\n", msg);
 	exit(1);
+}
+
+static void wake(int fd)
+{
+	int ret;
+	do {
+		ret = eventfd_write(fd, 1);
+	} while (ret < 0 && errno == EINTR);
+	if (ret < 0 && errno != EAGAIN)
+		die("eventfd write failed");
+}
+
+static void clear_wake(int fd)
+{
+	eventfd_t value;
+	int ret;
+	do {
+		ret = eventfd_read(fd, &value);
+	} while (ret < 0 && errno == EINTR);
+	if (ret < 0 && errno != EAGAIN)
+		die("eventfd read failed");
 }
 
 /* ---- wl_output (v4 provides the connector name) ---- */
@@ -156,33 +203,60 @@ static const struct wl_registry_listener registry_listener = {
 
 /* ---- shm buffer ---- */
 
-static void ensure_buffer(void)
+static int pixel_format(uint32_t fmt);
+
+static void destroy_buffer(struct buffer *buffer)
 {
-	if (buffer.wl && buffer.format == frame_state.format && buffer.width == frame_state.width &&
-	    buffer.height == frame_state.height && buffer.stride == frame_state.stride)
+	if (!buffer->wl)
 		return;
-	if (buffer.wl) {
-		wl_buffer_destroy(buffer.wl);
-		munmap(buffer.data, buffer.size);
-		buffer.wl = NULL;
-	}
-	buffer.format = frame_state.format;
-	buffer.width = frame_state.width;
-	buffer.height = frame_state.height;
-	buffer.stride = frame_state.stride;
-	buffer.size = (size_t)buffer.stride * buffer.height;
+	wl_buffer_destroy(buffer->wl);
+	munmap(buffer->data, buffer->size);
+	buffer->wl = NULL;
+	buffer->data = NULL;
+}
+
+static void ensure_buffer(struct buffer *buffer)
+{
+	if (buffer->wl && buffer->format == frame_state.format && buffer->width == frame_state.width &&
+	    buffer->height == frame_state.height && buffer->stride == frame_state.stride)
+		return;
+	destroy_buffer(buffer);
+	buffer->format = frame_state.format;
+	buffer->width = frame_state.width;
+	buffer->height = frame_state.height;
+	buffer->stride = frame_state.stride;
+	buffer->size = (size_t)buffer->stride * buffer->height;
 
 	int fd = memfd_create("sdcap", MFD_CLOEXEC);
-	if (fd < 0 || ftruncate(fd, buffer.size) < 0)
+	if (fd < 0 || ftruncate(fd, buffer->size) < 0)
 		die("memfd failed");
-	buffer.data = mmap(NULL, buffer.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-	if (buffer.data == MAP_FAILED)
+	buffer->data = mmap(NULL, buffer->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (buffer->data == MAP_FAILED)
 		die("mmap failed");
-	struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, buffer.size);
-	buffer.wl = wl_shm_pool_create_buffer(pool, 0, buffer.width, buffer.height, buffer.stride,
-					      buffer.format);
+	struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, buffer->size);
+	buffer->wl = wl_shm_pool_create_buffer(pool, 0, buffer->width, buffer->height, buffer->stride,
+					      buffer->format);
 	wl_shm_pool_destroy(pool);
 	close(fd);
+}
+
+static bool same_layout(const struct buffer *a, const struct buffer *b)
+{
+	return a->format == b->format && a->width == b->width && a->height == b->height &&
+	       a->stride == b->stride && a->y_invert == b->y_invert;
+}
+
+static struct rect full_rect(const struct buffer *buffer)
+{
+	return (struct rect){0, 0, buffer->width, buffer->height};
+}
+
+static void union_rect(struct rect *a, const struct rect *b)
+{
+	if (b->x0 < a->x0) a->x0 = b->x0;
+	if (b->y0 < a->y0) a->y0 = b->y0;
+	if (b->x1 > a->x1) a->x1 = b->x1;
+	if (b->y1 > a->y1) a->y1 = b->y1;
 }
 
 /* ---- screencopy frame ---- */
@@ -193,11 +267,22 @@ static void start_copy(struct zwlr_screencopy_frame_v1 *frame)
 		frame_state.failed = true;
 		return;
 	}
-	ensure_buffer();
+	if (pixel_format(frame_state.format) < 0) {
+		fprintf(stderr, "sdcap: unsupported shm format 0x%08x\n", frame_state.format);
+		frame_state.failed = true;
+		return;
+	}
+	if (!frame_state.width || !frame_state.height || frame_state.stride % 4 ||
+	    (uint64_t)frame_state.width * 4 > frame_state.stride ||
+	    (uint64_t)frame_state.stride * frame_state.height > INT32_MAX) {
+		frame_state.failed = true;
+		return;
+	}
+	ensure_buffer(frame_state.slot);
 	if (frame_state.use_damage && manager_version >= 2)
-		zwlr_screencopy_frame_v1_copy_with_damage(frame, buffer.wl);
+		zwlr_screencopy_frame_v1_copy_with_damage(frame, frame_state.slot->wl);
 	else
-		zwlr_screencopy_frame_v1_copy(frame, buffer.wl);
+		zwlr_screencopy_frame_v1_copy(frame, frame_state.slot->wl);
 }
 
 static void frame_buffer(void *data, struct zwlr_screencopy_frame_v1 *frame, uint32_t format,
@@ -231,19 +316,16 @@ static void frame_failed(void *data, struct zwlr_screencopy_frame_v1 *f)
 static void frame_damage(void *data, struct zwlr_screencopy_frame_v1 *f, uint32_t x, uint32_t y,
 			 uint32_t w, uint32_t h)
 {
-	int32_t x1 = x + w, y1 = y + h;
-	if (!frame_state.have_damage) {
-		frame_state.dx0 = x;
-		frame_state.dy0 = y;
-		frame_state.dx1 = x1;
-		frame_state.dy1 = y1;
-		frame_state.have_damage = true;
+	uint32_t width = frame_state.width, height = frame_state.height;
+	if (x >= width || y >= height || !w || !h)
 		return;
-	}
-	if ((int32_t)x < frame_state.dx0) frame_state.dx0 = x;
-	if ((int32_t)y < frame_state.dy0) frame_state.dy0 = y;
-	if (x1 > frame_state.dx1) frame_state.dx1 = x1;
-	if (y1 > frame_state.dy1) frame_state.dy1 = y1;
+	struct rect r = {x, y, x + (w > width - x ? width - x : w),
+			      y + (h > height - y ? height - y : h)};
+	if (frame_state.have_damage)
+		union_rect(&frame_state.damage, &r);
+	else
+		frame_state.damage = r;
+	frame_state.have_damage = true;
 }
 
 static void frame_linux_dmabuf(void *data, struct zwlr_screencopy_frame_v1 *f, uint32_t format,
@@ -251,7 +333,6 @@ static void frame_linux_dmabuf(void *data, struct zwlr_screencopy_frame_v1 *f, u
 
 static void frame_buffer_done(void *data, struct zwlr_screencopy_frame_v1 *frame)
 {
-	frame_state.done = true;
 	start_copy(frame);
 }
 
@@ -265,7 +346,231 @@ static const struct zwlr_screencopy_frame_v1_listener frame_listener = {
 	.buffer_done = frame_buffer_done,
 };
 
+/* ---- capture thread ---- */
+
+/* Only this thread dispatches Wayland. The wake fd interrupts a damage wait
+ * when the client requests a fresh snapshot or shuts down. */
+static void dispatch_wayland(int timeout)
+{
+	if (wl_display_prepare_read(display) < 0) {
+		if (wl_display_dispatch_pending(display) < 0)
+			die("wayland connection lost");
+		return;
+	}
+	struct pollfd fds[] = {
+		{.fd = wl_display_get_fd(display), .events = POLLIN},
+		{.fd = capture_wake, .events = POLLIN},
+	};
+	if (wl_display_flush(display) < 0) {
+		if (errno != EAGAIN)
+			die("wayland connection lost");
+		fds[0].events |= POLLOUT;
+	}
+	int ret = poll(fds, 2, timeout);
+	if (ret > 0 && (fds[0].revents & POLLIN)) {
+		if (wl_display_read_events(display) < 0 || wl_display_dispatch_pending(display) < 0)
+			die("wayland connection lost");
+	} else {
+		wl_display_cancel_read(display);
+		if (ret < 0 && errno != EINTR)
+			die("capture poll failed");
+		if (ret > 0 && (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)))
+			die("wayland connection lost");
+	}
+	if (ret > 0 && (fds[1].revents & POLLIN))
+		clear_wake(capture_wake);
+}
+
+static void sync_done(void *data, struct wl_callback *cb, uint32_t serial)
+{
+	(void)cb;
+	(void)serial;
+	*(bool *)data = true;
+}
+
+static bool sync_wayland(void)
+{
+	static const struct wl_callback_listener listener = {.done = sync_done};
+	struct wl_callback *cb = wl_display_sync(display);
+	bool done = false, stop;
+	wl_callback_add_listener(cb, &listener, &done);
+	for (;;) {
+		pthread_mutex_lock(&capture_lock);
+		stop = capture.stop;
+		pthread_mutex_unlock(&capture_lock);
+		if (done || stop)
+			break;
+		dispatch_wayland(-1);
+	}
+	wl_callback_destroy(cb);
+	return !stop;
+}
+
+/* Called with capture_lock held. Zero means idle, minus one means a request
+ * is outstanding and may wait indefinitely for a change. */
+static int capture_timeout(void)
+{
+	if (capture.pending)
+		return -1;
+	double left = capture.active_until - now_ms();
+	return left > 0 ? (int)left + 1 : 0;
+}
+
+static void drop_latest(void)
+{
+	if (capture.latest) {
+		capture.latest->busy = false;
+		capture.latest = NULL;
+	}
+}
+
+static void publish_frame(struct buffer *slot)
+{
+	slot->y_invert = frame_state.y_invert;
+	slot->damage = frame_state.have_damage ? frame_state.damage : full_rect(slot);
+	/* Damage is relative to the compositor's preceding capture. Include
+	 * every frame that was replaced before the encoder could take it. */
+	if (capture.latest) {
+		if (same_layout(slot, capture.latest))
+			union_rect(&slot->damage, &capture.latest->damage);
+		else
+			slot->damage = full_rect(slot);
+		drop_latest();
+	}
+	capture.latest = slot;
+}
+
+static void capture_frames(struct wl_output *out)
+{
+	bool snapshot = true;
+	uint64_t last_generation = 0;
+	double retry_at = 0;
+	for (;;) {
+		struct buffer *slot = NULL;
+		pthread_mutex_lock(&capture_lock);
+		bool stop = capture.stop;
+		int timeout = capture_timeout();
+		uint64_t generation = capture.generation;
+		double retry = retry_at - now_ms();
+		if (!timeout) {
+			drop_latest();
+			timeout = -1;
+		} else if (retry > 0) {
+			int delay = (int)retry + 1;
+			if (timeout < 0 || delay < timeout)
+				timeout = delay;
+		} else {
+			for (size_t i = 0; i < sizeof(buffers) / sizeof(buffers[0]); i++) {
+				if (!buffers[i].busy && !buffers[i].codec_busy) {
+					slot = &buffers[i];
+					slot->busy = true;
+					break;
+				}
+			}
+		}
+		pthread_mutex_unlock(&capture_lock);
+		if (stop)
+			return;
+		if (!slot) {
+			dispatch_wayland(timeout);
+			continue;
+		}
+
+		memset(&frame_state, 0, sizeof(frame_state));
+		frame_state.slot = slot;
+		frame_state.use_damage = !snapshot && generation == last_generation;
+		struct zwlr_screencopy_frame_v1 *frame =
+			zwlr_screencopy_manager_v1_capture_output(manager, 1, out);
+		zwlr_screencopy_frame_v1_add_listener(frame, &frame_listener, NULL);
+		while (!frame_state.ready && !frame_state.failed) {
+			pthread_mutex_lock(&capture_lock);
+			timeout = capture_timeout();
+			bool cancel = capture.stop || capture.generation != generation || !timeout;
+			pthread_mutex_unlock(&capture_lock);
+			if (cancel)
+				break;
+			dispatch_wayland(timeout);
+		}
+		zwlr_screencopy_frame_v1_destroy(frame);
+		snapshot = !frame_state.ready;
+		last_generation = generation;
+		/* An interrupted copy never signalled that it was safe to read.
+		 * Use a different backing store if this slot is needed again. */
+		if (snapshot && !frame_state.failed)
+			destroy_buffer(slot);
+
+		pthread_mutex_lock(&capture_lock);
+		bool current = !capture.stop && capture.generation == generation && capture_timeout();
+		bool notify = false;
+		if (current && frame_state.ready) {
+			notify = capture.pending && !capture.latest;
+			publish_frame(slot);
+		} else {
+			slot->busy = false;
+			if (current && frame_state.failed) {
+				drop_latest();
+				capture.failed = true;
+				capture.failed_width = frame_state.width;
+				capture.failed_height = frame_state.height;
+				retry_at = now_ms() + CAPTURE_RETRY_MS;
+				notify = capture.pending;
+			}
+		}
+		pthread_mutex_unlock(&capture_lock);
+		if (notify)
+			wake(main_wake);
+	}
+}
+
+static void *capture_thread(void *data)
+{
+	const char *want = data;
+	display = wl_display_connect(NULL);
+	if (!display)
+		die("cannot connect to Wayland display");
+	struct wl_registry *reg = wl_display_get_registry(display);
+	wl_registry_add_listener(reg, &registry_listener, NULL);
+	if (sync_wayland() && sync_wayland()) { /* collect wl_output names */
+		if (!shm)
+			die("compositor has no wl_shm");
+		if (!manager)
+			die("compositor does not support wlr-screencopy");
+		struct wl_output *target = NULL;
+		for (struct output *o = outputs; o; o = o->next)
+			if (o->name && strcmp(o->name, want) == 0)
+				target = o->wl;
+		if (!target) {
+			fprintf(stderr, "sdcap: output '%s' not found; available:", want);
+			for (struct output *o = outputs; o; o = o->next)
+				fprintf(stderr, " %s", o->name ? o->name : "?");
+			fprintf(stderr, "\n");
+			exit(1);
+		}
+		capture_frames(target);
+	}
+
+	for (size_t i = 0; i < sizeof(buffers) / sizeof(buffers[0]); i++)
+		if (buffers[i].wl)
+			wl_buffer_destroy(buffers[i].wl);
+	while (outputs) {
+		struct output *out = outputs;
+		outputs = out->next;
+		wl_output_destroy(out->wl);
+		free(out->name);
+		free(out);
+	}
+	if (manager)
+		zwlr_screencopy_manager_v1_destroy(manager);
+	if (shm)
+		wl_shm_destroy(shm);
+	wl_registry_destroy(reg);
+	wl_display_disconnect(display);
+	return NULL;
+}
+
 /* ---- output ---- */
+
+static bool poll_commands(int fd, short events, bool wait);
 
 static bool write_all(const void *p, size_t n)
 {
@@ -275,6 +580,8 @@ static bool write_all(const void *p, size_t n)
 		if (w < 0) {
 			if (errno == EINTR)
 				continue;
+			if (errno == EAGAIN && poll_commands(STDOUT_FILENO, POLLOUT, true))
+				continue;
 			return false;
 		}
 		b += w;
@@ -283,11 +590,11 @@ static bool write_all(const void *p, size_t n)
 	return true;
 }
 
-static bool emit(const uint8_t *jpeg, uint32_t len, uint32_t rx, uint32_t ry, uint32_t rw,
-		 uint32_t rh)
+static bool emit(const uint8_t *data, uint32_t len, uint32_t width, uint32_t height,
+		 uint32_t rx, uint32_t ry, uint32_t rw, uint32_t rh)
 {
-	uint32_t hdr[8] = {SDCF_MAGIC, len, frame_state.width, frame_state.height, rx, ry, rw, rh};
-	return write_all(hdr, sizeof(hdr)) && (len == 0 || write_all(jpeg, len));
+	uint32_t hdr[8] = {SDCF_MAGIC, len, width, height, rx, ry, rw, rh};
+	return write_all(hdr, sizeof(hdr)) && (len == 0 || write_all(data, len));
 }
 
 static int pixel_format(uint32_t fmt)
@@ -306,45 +613,34 @@ static int pixel_format(uint32_t fmt)
 	}
 }
 
-/* Shrink [x0,x1)x[y0,y1) (buffer rows) to the pixels that differ from prev.
- * Returns false when nothing changed. */
-static bool diff_rect(int32_t *x0, int32_t *y0, int32_t *x1, int32_t *y1)
+/* JPEG needs tight bounds. H.264 can stop at the first different row. */
+static bool diff_rect(const struct buffer *buffer, const struct buffer *prev, struct rect *r)
 {
-	const uint8_t *cur = buffer.data;
-	int32_t top = -1, bottom = -1, left = *x1, right = *x0;
-	for (int32_t y = *y0; y < *y1; y++) {
-		const uint32_t *a = (const uint32_t *)(cur + (size_t)y * buffer.stride);
-		const uint32_t *b = (const uint32_t *)(prev + (size_t)y * buffer.stride);
-		if (memcmp(a + *x0, b + *x0, (size_t)(*x1 - *x0) * 4) == 0)
+	int32_t top = -1, bottom = -1, left = r->x1, right = r->x0;
+	for (int32_t y = r->y0; y < r->y1; y++) {
+		const uint32_t *a = (const uint32_t *)(buffer->data + (size_t)y * buffer->stride);
+		const uint32_t *b = (const uint32_t *)(prev->data + (size_t)y * prev->stride);
+		if (memcmp(a + r->x0, b + r->x0, (size_t)(r->x1 - r->x0) * 4) == 0)
 			continue;
+		if (use_h264)
+			return true;
 		if (top < 0)
 			top = y;
 		bottom = y;
-		int32_t l = *x0, r = *x1 - 1;
+		int32_t l = r->x0, last = r->x1 - 1;
 		while (l < left && a[l] == b[l])
 			l++;
-		while (r >= right && a[r] == b[r])
-			r--;
+		while (last >= right && a[last] == b[last])
+			last--;
 		if (l < left)
 			left = l;
-		if (r + 1 > right)
-			right = r + 1;
+		if (last + 1 > right)
+			right = last + 1;
 	}
 	if (top < 0)
 		return false;
-	*x0 = left, *x1 = right, *y0 = top, *y1 = bottom + 1;
+	*r = (struct rect){left, top, right, bottom + 1};
 	return true;
-}
-
-static void remember_frame(void)
-{
-	if (prev_size != buffer.size) {
-		free(prev);
-		prev = malloc(buffer.size);
-		prev_size = prev ? buffer.size : 0;
-	}
-	if (prev)
-		memcpy(prev, buffer.data, buffer.size);
 }
 
 /* ---- H.264 ---- */
@@ -397,13 +693,15 @@ static bool h264_try_open(const char *name, int w, int h, enum AVPixelFormat src
 	}
 	enc.ctx = c;
 	enc.frame = av_frame_alloc();
-	enc.frame->format = c->pix_fmt;
-	enc.frame->width = w;
-	enc.frame->height = h;
-	if (av_frame_get_buffer(enc.frame, 0) < 0)
-		die("av_frame_get_buffer failed");
 	enc.pkt = av_packet_alloc();
+	if (!enc.frame || !enc.pkt)
+		die("out of memory");
 	if (!nvenc) {
+		enc.frame->format = c->pix_fmt;
+		enc.frame->width = w;
+		enc.frame->height = h;
+		if (av_frame_get_buffer(enc.frame, 0) < 0)
+			die("av_frame_get_buffer failed");
 		enc.sws = sws_getContext(w, h, src_fmt, w, h, AV_PIX_FMT_YUV420P, SWS_POINT, NULL, NULL,
 					 NULL);
 		if (!enc.sws)
@@ -426,35 +724,58 @@ static bool h264_open(int w, int h, enum AVPixelFormat src_fmt)
 	       h264_try_open("libx264", w, h, src_fmt);
 }
 
-/* Encode the current shm buffer; returns the encoded size in enc.out (0 on error). */
-static size_t h264_encode(bool idr)
+static void release_codec_buffer(void *opaque, uint8_t *data)
 {
-	int W = frame_state.width & ~1, H = frame_state.height & ~1; /* 4:2:0 needs even sizes */
+	(void)data;
+	struct buffer *buffer = opaque;
+	pthread_mutex_lock(&capture_lock);
+	buffer->codec_busy = false;
+	bool free_slot = !buffer->busy;
+	pthread_mutex_unlock(&capture_lock);
+	if (free_slot)
+		wake(capture_wake);
+}
+
+/* Encode the current shm buffer; returns the encoded size in enc.out (0 on error). */
+static size_t h264_encode(struct buffer *buffer, bool idr)
+{
+	int W = buffer->width & ~1, H = buffer->height & ~1; /* 4:2:0 needs even sizes */
 	enum AVPixelFormat src_fmt =
-		pixel_format(frame_state.format) == TJPF_RGBX ? AV_PIX_FMT_RGB0 : AV_PIX_FMT_BGR0;
+		pixel_format(buffer->format) == TJPF_RGBX ? AV_PIX_FMT_RGB0 : AV_PIX_FMT_BGR0;
 	if (!enc.ctx || enc.width != W || enc.height != H || enc.src_fmt != src_fmt) {
 		if (!h264_open(W, H, src_fmt))
 			return 0;
 		idr = true;
 	}
-	if (av_frame_make_writable(enc.frame) < 0)
-		return 0;
-
 	/* Point at the top row; a negative stride walks a bottom-up buffer. */
-	const uint8_t *top = buffer.data;
-	int stride = buffer.stride;
-	if (frame_state.y_invert) {
-		top += (size_t)(frame_state.height - 1) * buffer.stride;
+	uint8_t *top = buffer->data;
+	int stride = buffer->stride;
+	if (buffer->y_invert) {
+		top += (size_t)(buffer->height - 1) * buffer->stride;
 		stride = -stride;
 	}
 	if (enc.sws) {
+		if (av_frame_make_writable(enc.frame) < 0)
+			return 0;
 		const uint8_t *src[1] = {top};
 		int src_stride[1] = {stride};
 		sws_scale(enc.sws, src, src_stride, 0, H, enc.frame->data, enc.frame->linesize);
 	} else {
-		for (int y = 0; y < H; y++)
-			memcpy(enc.frame->data[0] + (size_t)y * enc.frame->linesize[0],
-			       top + (ptrdiff_t)y * stride, (size_t)W * 4);
+		/* NVENC copies packed RGB rows into its own input surface. Pin the
+		 * SHM slot until libavcodec drops its last reference to the frame.
+		 * Its software input copy accepts a signed source stride. */
+		enc.frame->format = enc.ctx->pix_fmt;
+		enc.frame->width = W;
+		enc.frame->height = H;
+		enc.frame->buf[0] = av_buffer_create(buffer->data, buffer->size, release_codec_buffer,
+						     buffer, AV_BUFFER_FLAG_READONLY);
+		if (!enc.frame->buf[0])
+			return 0;
+		pthread_mutex_lock(&capture_lock);
+		buffer->codec_busy = true;
+		pthread_mutex_unlock(&capture_lock);
+		enc.frame->data[0] = top;
+		enc.frame->linesize[0] = stride;
 	}
 
 	enc.frame->pts = enc.pts++;
@@ -463,7 +784,10 @@ static size_t h264_encode(bool idr)
 		enc.frame->flags |= AV_FRAME_FLAG_KEY;
 	else
 		enc.frame->flags &= ~AV_FRAME_FLAG_KEY;
-	if (avcodec_send_frame(enc.ctx, enc.frame) < 0)
+	int ret = avcodec_send_frame(enc.ctx, enc.frame);
+	if (!enc.sws)
+		av_frame_unref(enc.frame);
+	if (ret < 0)
 		return 0;
 
 	size_t len = 0;
@@ -481,67 +805,27 @@ static size_t h264_encode(bool idr)
 	return len;
 }
 
-static bool capture(struct wl_output *out, bool use_damage)
+static bool encode_frame(struct buffer *buffer, struct rect r, bool full, double t_start,
+			 int skipped, bool *sent)
 {
-	double t_start = now_ms();
-	int skipped = 0;
-again:
-	memset(&frame_state, 0, sizeof(frame_state));
-	frame_state.use_damage = use_damage;
-
-	struct zwlr_screencopy_frame_v1 *frame =
-		zwlr_screencopy_manager_v1_capture_output(manager, 1, out);
-	zwlr_screencopy_frame_v1_add_listener(frame, &frame_listener, NULL);
-
-	while (!frame_state.ready && !frame_state.failed) {
-		if (wl_display_dispatch(display) < 0)
-			die("wayland connection lost");
-	}
-	zwlr_screencopy_frame_v1_destroy(frame);
-
-	if (frame_state.failed)
-		return emit(NULL, 0, 0, 0, 0, 0);
-
-	int pf = pixel_format(frame_state.format);
-	if (pf < 0) {
-		fprintf(stderr, "sdcap: unsupported shm format 0x%08x\n", frame_state.format);
-		return emit(NULL, 0, 0, 0, 0, 0);
-	}
-
-	int32_t W = frame_state.width, H = frame_state.height;
-	/* Rectangle in buffer coordinates (rows as stored in memory). */
-	int32_t x0 = 0, y0 = 0, x1 = W, y1 = H;
-	bool comparable = prev && prev_size == buffer.size;
-	if (use_damage && comparable) {
-		if (frame_state.have_damage) {
-			x0 = frame_state.dx0 < 0 ? 0 : frame_state.dx0;
-			y0 = frame_state.dy0 < 0 ? 0 : frame_state.dy0;
-			x1 = frame_state.dx1 > W ? W : frame_state.dx1;
-			y1 = frame_state.dy1 > H ? H : frame_state.dy1;
-			if (x1 <= x0 || y1 <= y0)
-				x0 = 0, y0 = 0, x1 = W, y1 = H;
-		}
-		/* Compositors often report the whole output as damaged; find what
-		 * really changed and skip identical frames entirely. */
-		if (!diff_rect(&x0, &y0, &x1, &y1)) {
-			skipped++;
-			goto again;
-		}
-	}
-	remember_frame();
+	int32_t W = buffer->width, H = buffer->height;
 	if (use_h264) {
 		double t_captured = now_ms();
-		size_t len = h264_encode(!use_damage);
+		size_t len = h264_encode(buffer, full);
 		if (debug_timing)
 			fprintf(stderr, "sdcap: capture+diff %.1f ms (%d identical skipped), h264 %.1f ms, %zu bytes%s\n",
 				t_captured - t_start, skipped, now_ms() - t_captured, len,
-				use_damage ? "" : " (IDR)");
+				full ? " (IDR)" : "");
 		if (!len && !enc.ctx)
 			die("no usable H.264 encoder");
-		return emit(enc.out, len, 0, 0, frame_state.width & ~1, frame_state.height & ~1);
+		if (!len)
+			h264_close();
+		*sent = len != 0;
+		return emit(enc.out, len, W, H, 0, 0, W & ~1, H & ~1);
 	}
+	int32_t x0 = r.x0, y0 = r.y0, x1 = r.x1, y1 = r.y1;
 	/* Damage/diff work in buffer rows; convert to screen rows. */
-	if (frame_state.y_invert) {
+	if (buffer->y_invert) {
 		int32_t t = H - y1;
 		y1 = H - y0;
 		y0 = t;
@@ -569,27 +853,219 @@ again:
 	// Locate the top-left of the rectangle inside the buffer.
 	int flags = TJFLAG_FASTDCT;
 	const uint8_t *src;
-	if (frame_state.y_invert) {
-		src = (const uint8_t *)buffer.data + (size_t)(H - y1) * buffer.stride + x0 * 4;
+	if (buffer->y_invert) {
+		src = buffer->data + (size_t)(H - y1) * buffer->stride + x0 * 4;
 		flags |= TJFLAG_BOTTOMUP;
 	} else {
-		src = (const uint8_t *)buffer.data + (size_t)y0 * buffer.stride + x0 * 4;
+		src = buffer->data + (size_t)y0 * buffer->stride + x0 * 4;
 	}
 
 	double t_captured = now_ms();
 	unsigned char *jpeg = NULL;
 	unsigned long jpeg_len = 0;
-	if (tjCompress2(tj, src, rw, buffer.stride, rh, pf, &jpeg, &jpeg_len, subsamp, quality,
-			flags) != 0) {
+	if (tjCompress2(tj, src, rw, buffer->stride, rh, pixel_format(buffer->format), &jpeg,
+			&jpeg_len, subsamp, quality, flags) != 0) {
 		fprintf(stderr, "sdcap: tjCompress2: %s\n", tjGetErrorStr2(tj));
-		return emit(NULL, 0, 0, 0, 0, 0);
+		tjFree(jpeg);
+		return emit(NULL, 0, W, H, 0, 0, 0, 0);
 	}
 	if (debug_timing)
 		fprintf(stderr, "sdcap: capture+diff %.1f ms (%d identical skipped), encode %.1f ms, %dx%d, %lu bytes\n",
 			t_captured - t_start, skipped, now_ms() - t_captured, rw, rh, jpeg_len);
-	bool ok = emit(jpeg, jpeg_len, x0, y0, rw, rh);
+	*sent = true;
+	bool ok = emit(jpeg, jpeg_len, W, H, x0, y0, rw, rh);
 	tjFree(jpeg);
 	return ok;
+}
+
+/* ---- request thread ---- */
+
+static void request_snapshot(void)
+{
+	capture.generation++;
+	drop_latest();
+	capture.failed = false;
+}
+
+static void begin_request(bool full)
+{
+	pthread_mutex_lock(&capture_lock);
+	double now = now_ms();
+	if (full || now >= capture.active_until)
+		request_snapshot();
+	capture.active_until = now + CAPTURE_IDLE_MS;
+	capture.pending = true;
+	pthread_mutex_unlock(&capture_lock);
+	wake(capture_wake);
+}
+
+static struct {
+	char *data;
+	size_t next, end, capacity, full_pending;
+	double quit_at;
+} commands;
+
+/* Read ahead while waiting for a frame or a writable output pipe. */
+static bool poll_commands(int fd, short events, bool wait)
+{
+	double deadline = commands.quit_at;
+	int unread = 0;
+	/* Give each blocked write a full grace period after shutdown starts. */
+	if (deadline && fd == STDOUT_FILENO) {
+		deadline = now_ms() + QUIT_GRACE_MS;
+		if (ioctl(fd, FIONREAD, &unread) < 0)
+			unread = 0;
+	}
+	struct pollfd fds[] = {
+		{.fd = commands.quit_at ? -1 : STDIN_FILENO, .events = POLLIN},
+		{.fd = fd, .events = events},
+	};
+	int ret;
+	for (;;) {
+		int timeout = wait ? -1 : 0;
+		if (deadline) {
+			double left = deadline - now_ms();
+			if (left <= 0)
+				return false;
+			if (wait)
+				timeout = (int)left + 1;
+		}
+		ret = poll(fds, 2, timeout);
+		if (ret < 0 && errno == EINTR)
+			continue;
+		/* Small reads can drain bytes without freeing a writable pipe slot. */
+		int remaining;
+		if (ret != 0 || unread == 0 || ioctl(fd, FIONREAD, &remaining) < 0 || remaining >= unread)
+			break;
+		unread = remaining;
+		deadline = now_ms() + QUIT_GRACE_MS;
+	}
+	if (ret <= 0)
+		return ret == 0 && !wait;
+	if (fd == main_wake && (fds[1].revents & POLLIN))
+		clear_wake(main_wake);
+	if (!fds[0].revents)
+		return true;
+	char input[64];
+	ssize_t count = read(STDIN_FILENO, input, sizeof(input));
+	if (count < 0)
+		return errno == EINTR || errno == EAGAIN;
+	if (count == 0)
+		commands.quit_at = now_ms() + QUIT_GRACE_MS;
+	for (ssize_t i = 0; i < count; i++) {
+		if (input[i] == 'Q') {
+			commands.quit_at = now_ms() + QUIT_GRACE_MS;
+			break;
+		}
+		if (input[i] != 'F' && input[i] != 'D')
+			continue;
+		if (commands.end == commands.capacity) {
+			if (commands.next) {
+				commands.end -= commands.next;
+				memmove(commands.data, commands.data + commands.next, commands.end);
+				commands.next = 0;
+			} else {
+				size_t capacity = commands.capacity ? 2 * commands.capacity : sizeof(input);
+				char *data = realloc(commands.data, capacity);
+				if (!data)
+					die("out of memory");
+				commands.data = data;
+				commands.capacity = capacity;
+			}
+		}
+		commands.data[commands.end++] = input[i];
+		if (input[i] == 'F')
+			commands.full_pending++;
+	}
+	return true;
+}
+
+static void serve_requests(void)
+{
+	struct buffer *prev = NULL;
+	char cmd = 0;
+	double t_start = 0;
+	int skipped = 0;
+	for (;;) {
+		if ((!cmd && commands.next < commands.end) || (cmd == 'D' && commands.full_pending)) {
+			if (!cmd) {
+				cmd = commands.data[commands.next++];
+				if (cmd == 'F')
+					commands.full_pending--;
+				t_start = now_ms();
+				skipped = 0;
+			}
+			/* Answer D with a snapshot so a queued F never waits for damage. */
+			if (cmd == 'D' && commands.full_pending)
+				cmd = 'F';
+			if (cmd == 'F' && commands.quit_at)
+				commands.quit_at = now_ms() + QUIT_GRACE_MS;
+			begin_request(cmd == 'F');
+		}
+		if (!cmd) {
+			if (commands.quit_at || !poll_commands(main_wake, POLLIN, true))
+				break;
+			continue;
+		}
+		pthread_mutex_lock(&capture_lock);
+		bool failed = capture.failed;
+		uint32_t width = capture.failed_width, height = capture.failed_height;
+		struct buffer *buffer = NULL;
+		if (failed) {
+			capture.failed = false;
+		} else {
+			buffer = capture.latest;
+			capture.latest = NULL;
+		}
+		pthread_mutex_unlock(&capture_lock);
+		if (!buffer && !failed) {
+			if (cmd == 'D' && prev && commands.quit_at)
+				break;
+			if (!poll_commands(main_wake, POLLIN, true))
+				break;
+			continue;
+		}
+
+		bool sent = false;
+		bool ok;
+		if (failed) {
+			ok = emit(NULL, 0, width, height, 0, 0, 0, 0);
+		} else {
+			struct rect r = full_rect(buffer);
+			if (cmd == 'D' && prev && same_layout(buffer, prev)) {
+				r = buffer->damage;
+				if (!diff_rect(buffer, prev, &r)) {
+					pthread_mutex_lock(&capture_lock);
+					buffer->busy = false;
+					pthread_mutex_unlock(&capture_lock);
+					wake(capture_wake);
+					skipped++;
+					if (!poll_commands(main_wake, POLLIN, false))
+						break;
+					continue;
+				}
+			}
+			ok = encode_frame(buffer, r, cmd == 'F', t_start, skipped, &sent);
+		}
+		pthread_mutex_lock(&capture_lock);
+		if (sent) {
+			if (prev)
+				prev->busy = false;
+			prev = buffer;
+		} else if (buffer) {
+			buffer->busy = false;
+			/* The client never received this damage. Take a new complete
+			 * snapshot so the next D can compare against the last send. */
+			request_snapshot();
+		}
+		capture.pending = false;
+		pthread_mutex_unlock(&capture_lock);
+		wake(capture_wake);
+		if (!ok)
+			break;
+		cmd = 0;
+	}
+	free(commands.data);
 }
 
 int main(int argc, char **argv)
@@ -598,7 +1074,6 @@ int main(int argc, char **argv)
 		fprintf(stderr, "usage: %s <output-name> [quality] [subsampling] [jpeg|h264]\n", argv[0]);
 		return 2;
 	}
-	const char *want = argv[1];
 	if (argc > 2)
 		quality = atoi(argv[2]);
 	if (argc > 3)
@@ -609,52 +1084,42 @@ int main(int argc, char **argv)
 		subsamp = TJSAMP_420;
 	use_h264 = argc > 4 && strcmp(argv[4], "h264") == 0;
 
-	display = wl_display_connect(NULL);
-	if (!display)
-		die("cannot connect to Wayland display");
-	struct wl_registry *reg = wl_display_get_registry(display);
-	wl_registry_add_listener(reg, &registry_listener, NULL);
-	wl_display_roundtrip(display);
-	wl_display_roundtrip(display); /* collect wl_output names */
-
-	if (!shm)
-		die("compositor has no wl_shm");
-	if (!manager)
-		die("compositor does not support wlr-screencopy");
-
-	struct wl_output *target = NULL;
-	for (struct output *o = outputs; o; o = o->next)
-		if (o->name && strcmp(o->name, want) == 0)
-			target = o->wl;
-	if (!target) {
-		fprintf(stderr, "sdcap: output '%s' not found; available:", want);
-		for (struct output *o = outputs; o; o = o->next)
-			fprintf(stderr, " %s", o->name ? o->name : "?");
-		fprintf(stderr, "\n");
-		return 1;
-	}
-
 	debug_timing = getenv("SDCAP_DEBUG") != NULL;
 	tj = tjInitCompress();
 	if (!tj)
 		die("tjInitCompress failed");
 
-	for (;;) {
-		char cmd;
-		ssize_t r = read(STDIN_FILENO, &cmd, 1);
-		if (r == 0 || (r < 0 && errno != EINTR))
-			break;
-		if (r < 0)
-			continue;
-		if (cmd == 'Q')
-			break;
-		if (cmd != 'F' && cmd != 'D')
-			continue;
-		if (!capture(target, cmd == 'D'))
-			break;
+	capture_wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+	main_wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+	if (capture_wake < 0 || main_wake < 0)
+		die("eventfd failed");
+	pthread_t thread;
+	if (pthread_create(&thread, NULL, capture_thread, argv[1]) != 0)
+		die("pthread_create failed");
+	/* Let stdin interrupt writes when the caller stops draining its pipe. */
+	struct stat output;
+	int output_flags = -1;
+	if (fstat(STDOUT_FILENO, &output) == 0 && S_ISFIFO(output.st_mode)) {
+		output_flags = fcntl(STDOUT_FILENO, F_GETFL);
+		if (output_flags >= 0)
+			fcntl(STDOUT_FILENO, F_SETFL, output_flags | O_NONBLOCK);
 	}
+	serve_requests();
+	if (output_flags >= 0)
+		fcntl(STDOUT_FILENO, F_SETFL, output_flags);
+	pthread_mutex_lock(&capture_lock);
+	capture.stop = true;
+	pthread_mutex_unlock(&capture_lock);
+	wake(capture_wake);
+	pthread_join(thread, NULL);
+
 	tjDestroy(tj);
 	h264_close();
-	wl_display_disconnect(display);
+	free(enc.out);
+	for (size_t i = 0; i < sizeof(buffers) / sizeof(buffers[0]); i++)
+		if (buffers[i].data)
+			munmap(buffers[i].data, buffers[i].size);
+	close(main_wake);
+	close(capture_wake);
 	return 0;
 }

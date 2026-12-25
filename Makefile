@@ -15,7 +15,7 @@ build/wlr-screencopy-unstable-v1-protocol.c: $(PROTO) | build
 	wayland-scanner private-code $< $@
 
 build/sdcap: sdcap/sdcap.c $(GEN)
-	$(CC) $(CFLAGS) -Ibuild -o $@ sdcap/sdcap.c build/wlr-screencopy-unstable-v1-protocol.c \
+	$(CC) $(CFLAGS) -pthread -Ibuild -o $@ sdcap/sdcap.c build/wlr-screencopy-unstable-v1-protocol.c \
 		$$(pkg-config --cflags --libs $(PKGS))
 
 clean:
