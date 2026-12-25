@@ -109,6 +109,9 @@ FAREWELL_WAIT = 1.5      # at shutdown, for all farewells together
 REMOVAL_WAIT = 6.0       # at shutdown, for all monitor removals together
 HYPR_TIMEOUT = 5.0
 HYPR_REMOVE_TIMEOUT = 2.0
+EVENT_RETRY = 1.0         # between connections to Hyprland's event socket
+EVENT_BIND_TIMEOUT = 1.0  # for hyprctl there; the teardown waits for it
+EVENT_LINE_MAX = 1024     # longer event lines are cut
 USB_STOP_TIMEOUT = 4.0   # for the USB watcher to close its prompt
 
 # Kernel liveness checks of TCP viewers (seconds, probes, milliseconds).
@@ -569,12 +572,94 @@ class VirtualMonitor:
             self.rate_offset ^= 1
             self.apply()
 
-    def bind_device(self, device_name):
+    def bind_device(self, device_name, timeout=None):
         hypr("eval", "hl.device({ name = %s, output = %s })"
-             % (lua_str(device_name), lua_str(self.name)))
+             % (lua_str(device_name), lua_str(self.name)), timeout=timeout)
 
     def remove(self):
         remove_output(self.name)
+
+
+def event_socket_path():
+    """Hyprland's event socket, or None outside of a session."""
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    instance = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+    if runtime and instance:
+        return os.path.join(runtime, "hypr", instance, ".socket2.sock")
+    return None
+
+
+class ReloadWatcher:
+    """Binds the input devices again when Hyprland has reloaded its configuration, which
+    forgets what hyprctl eval has set. The monitor is left as it is."""
+
+    def __init__(self, monitor, device_names, session_stop):
+        self.monitor, self.device_names = monitor, device_names
+        self.partial = b""  # the start of a line still being received
+        self.warned = False
+        self.stop = threading.Event()
+        self.session_stop = session_stop  # only read here
+        self.thread = threading.Thread(target=self.run, daemon=True)
+
+    def stopped(self):
+        return self.stop.is_set() or self.session_stop.is_set()
+
+    def start(self):
+        if not self.stopped():
+            self.thread.start()
+
+    def run(self):
+        path = event_socket_path()
+        if not path:
+            self.warn("XDG_RUNTIME_DIR or HYPRLAND_INSTANCE_SIGNATURE is not set")
+            return
+        while not self.stopped():
+            try:
+                with socket.socket(socket.AF_UNIX) as sock:
+                    sock.settimeout(WATCH_INTERVAL)
+                    sock.connect(path)
+                    self.listen(sock)
+                self.warn("connection closed")
+            except OSError as e:
+                self.warn(e)
+            self.stop.wait(EVENT_RETRY)
+
+    def warn(self, problem):
+        if not (self.warned or self.stopped()):
+            self.warned = True
+            log.warning("no events from Hyprland (%s): after a config reload, touch and pen "
+                        "may act on the wrong screen", problem)
+
+    def listen(self, sock):
+        self.bind()  # a reload may have happened while nobody listened
+        self.partial = b""
+        while not self.stopped():
+            try:
+                data = sock.recv(4096)
+            except TimeoutError:
+                continue
+            if not data:
+                return
+            *lines, rest = (self.partial + data).split(b"\n")
+            self.partial = rest[:EVENT_LINE_MAX]
+            if any(line.startswith(b"configreloaded>>") for line in lines):
+                self.bind()
+
+    def bind(self):
+        for name in self.device_names:
+            if self.stopped():
+                return
+            try:
+                self.monitor.bind_device(name, timeout=EVENT_BIND_TIMEOUT)
+            except (RuntimeError, OSError) as e:
+                log.warning("cannot bind %s to %s: %s", name, self.monitor.name,
+                            " ".join(str(e).split()))
+
+    def close(self):
+        """No binding starts or runs after this returns."""
+        self.stop.set()
+        if self.thread.ident is not None:  # not started for a session that has ended
+            self.thread.join()
 
 
 # --------------------------------------------------------------------------
@@ -1040,6 +1125,7 @@ class Session:
         self.touch = None
         self.pen = None         # only with --pen tablet
         self.keyboard = None
+        self.watcher = None     # binds touch and pen again after a reload
         self.touch_mode = None
         self.monitor_name = self.touch_name = self.pen_name = self.keyboard_name = None
         self.output = None      # name of the output that still has to be removed
@@ -1419,6 +1505,10 @@ class Session:
                 self.monitor.bind_device(self.touch_name)
                 if self.pen:
                     self.monitor.bind_device(self.pen_name)
+                names = [self.touch_name] + ([self.pen_name] if self.pen else [])
+                watcher = ReloadWatcher(self.monitor, names, self.stop)
+                watcher.start()
+                self.watcher = watcher
             # Before the stream starts, so that an early pause holds back the first frame.
             for htype, value in self.early_state.items():
                 self.apply_viewer_state(htype, value)
@@ -1747,6 +1837,9 @@ class Session:
         self.transport.shutdown()
 
     def remove_devices(self):
+        watcher, self.watcher = self.watcher, None
+        if watcher:
+            watcher.close()  # before the devices it binds are gone
         touch, pen, keyboard = self.touch, self.pen, self.keyboard
         self.touch = self.pen = self.keyboard = None
         for obj in (touch, pen, keyboard):
@@ -1769,6 +1862,9 @@ class Session:
                 return
             self.closed = True
         self.stop.set()
+        watcher = self.watcher
+        if watcher:
+            watcher.stop.set()
         self.ping_wake.set()
         self.playing.set()
         with self.flow:

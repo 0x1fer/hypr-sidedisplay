@@ -123,6 +123,19 @@ class FakeUInput:
         self.closed = True
 
 
+class FakeWatcher:
+    """Listens to nothing; test_reload.py uses the real ReloadWatcher."""
+
+    def __init__(self, monitor, device_names, session_stop):
+        self.stop = threading.Event()
+
+    def start(self):
+        pass
+
+    def close(self):
+        pass
+
+
 class FakeCapturer:
     """A static screen: one full frame per request, damage never arrives.
 
@@ -360,10 +373,14 @@ class Case(unittest.TestCase):
         self.patch("hypr", self.hypr)
         self.patch("UInputDevice", FakeUInput)
         self.patch("Capturer", FakeCapturer)
+        self.patch("ReloadWatcher", FakeWatcher)
         self.patch_popen(FakeNotify)
         self.patch("PING_INTERVAL", 0.05)
         self.patch("INPUT_SETTLE", 0.0)
-        env = mock.patch.dict(os.environ, {"XDG_STATE_HOME": self.tmp.name})
+        # Nothing may reach the user's Hyprland.
+        env = mock.patch.dict(os.environ, {"XDG_STATE_HOME": self.tmp.name,
+                                           "XDG_RUNTIME_DIR": self.tmp.name,
+                                           "HYPRLAND_INSTANCE_SIGNATURE": "test"})
         env.start()
         self.addCleanup(env.stop)
         self.gate = sd.Gatekeeper()
