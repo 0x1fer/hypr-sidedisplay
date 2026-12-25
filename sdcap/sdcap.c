@@ -1,6 +1,6 @@
 // sdcap - capture one Wayland output via wlr-screencopy and emit JPEG or H.264 frames.
 //
-// Usage: sdcap <output-name> <quality 1-100> <subsampling 0-5> [jpeg|h264]
+// Usage: sdcap <output-name> <quality 1-100> <subsampling 0-5> [jpeg|h264] [parts 1|4]
 //
 // Control protocol (stdin, one byte per request):
 //   'F'  capture the next frame immediately: whole output (JPEG) or an IDR frame (H.264)
@@ -11,6 +11,9 @@
 //   u32 magic 'SDCF', u32 data_len, u32 out_w, u32 out_h,
 //   u32 rect_x, u32 rect_y, u32 rect_w, u32 rect_h
 // data_len == 0 means the capture failed (the caller may retry).
+// With parts 4 (default 1) a large JPEG rectangle is answered with exactly 4
+// horizontal stripes, top to bottom, each a header and a JPEG of its own rectangle.
+// The magic is 'SDCM' (more follows) on all of them but the last, which has 'SDCF'.
 // H.264 output is one Annex-B access unit per request with a single slice and no
 // frame delay; SPS/PPS precede every IDR frame. SDCAP_ENCODER=<ffmpeg encoder>
 // overrides the encoder choice (default: h264_nvenc, then libx264).
@@ -42,6 +45,11 @@
 #include "wlr-screencopy-unstable-v1-client-protocol.h"
 
 #define SDCF_MAGIC 0x46434453u /* "SDCF" */
+#define SDCM_MAGIC 0x4D434453u /* "SDCM" */
+
+#define MAX_PARTS 4                    /* a split frame has exactly this many */
+#define STRIPE_MIN_PIXELS (128 * 1024) /* smaller rectangles are not split */
+#define STRIPE_MIN_ROWS 32
 
 #define DRM_FORMAT_XRGB8888 0x34325258u
 #define DRM_FORMAT_ARGB8888 0x34325241u
@@ -109,6 +117,35 @@ static double now_ms(void)
 static int quality = 70;
 static int subsamp = TJSAMP_420;
 static bool use_h264;
+static int jpeg_parts = 1;
+
+struct stripe {
+	const uint8_t *src;
+	int width, height, pitch, format, flags;
+	unsigned char *jpeg;
+	unsigned long len;
+	bool ok;
+};
+
+/* Persistent compressors for the stripes after the first, which the request thread
+ * takes itself. The request thread fills and reads stripe[] only while pending == 0;
+ * during a job each thread touches only its own stripe. The other job fields are
+ * guarded by lock. */
+static struct {
+	pthread_mutex_t lock;
+	pthread_cond_t work, done;
+	pthread_t threads[MAX_PARTS - 1];
+	tjhandle tj[MAX_PARTS - 1];
+	int workers;
+	uint64_t job;
+	int stripes, pending;
+	bool stop;
+	struct stripe stripe[MAX_PARTS];
+} pool = {
+	.lock = PTHREAD_MUTEX_INITIALIZER,
+	.work = PTHREAD_COND_INITIALIZER,
+	.done = PTHREAD_COND_INITIALIZER,
+};
 
 static struct {
 	AVCodecContext *ctx;
@@ -590,11 +627,17 @@ static bool write_all(const void *p, size_t n)
 	return true;
 }
 
+static bool emit_part(uint32_t magic, const uint8_t *data, uint32_t len, uint32_t width,
+		      uint32_t height, uint32_t rx, uint32_t ry, uint32_t rw, uint32_t rh)
+{
+	uint32_t hdr[8] = {magic, len, width, height, rx, ry, rw, rh};
+	return write_all(hdr, sizeof(hdr)) && (len == 0 || write_all(data, len));
+}
+
 static bool emit(const uint8_t *data, uint32_t len, uint32_t width, uint32_t height,
 		 uint32_t rx, uint32_t ry, uint32_t rw, uint32_t rh)
 {
-	uint32_t hdr[8] = {SDCF_MAGIC, len, width, height, rx, ry, rw, rh};
-	return write_all(hdr, sizeof(hdr)) && (len == 0 || write_all(data, len));
+	return emit_part(SDCF_MAGIC, data, len, width, height, rx, ry, rw, rh);
 }
 
 static int pixel_format(uint32_t fmt)
@@ -641,6 +684,103 @@ static bool diff_rect(const struct buffer *buffer, const struct buffer *prev, st
 		return false;
 	*r = (struct rect){left, top, right, bottom + 1};
 	return true;
+}
+
+/* ---- JPEG stripes ---- */
+
+/* Split a w x h rectangle into parts (1 or MAX_PARTS) horizontal stripes of about equal
+ * height, or leave it whole if it is too small; the viewer stays in step with no other
+ * number. Stripe i covers its rows edge[i] to edge[i + 1]. Inner edges are multiples of
+ * 16 and every stripe of a split has at least STRIPE_MIN_ROWS rows.
+ * Returns the number of stripes, 1 or MAX_PARTS. */
+static int split_stripes(int32_t w, int32_t h, int parts, int32_t edge[MAX_PARTS + 1])
+{
+	int n = parts;
+	if (h < n * STRIPE_MIN_ROWS || (int64_t)w * h < STRIPE_MIN_PIXELS)
+		n = 1;
+	int32_t blocks = (h + 15) / 16;
+	for (int i = 0; i < n; i++)
+		edge[i] = blocks * i / n * 16;
+	edge[n] = h;
+	return n;
+}
+
+static void compress_stripe(tjhandle handle, struct stripe *s)
+{
+	s->jpeg = NULL;
+	s->len = 0;
+	s->ok = tjCompress2(handle, s->src, s->width, s->pitch, s->height, s->format, &s->jpeg,
+			    &s->len, subsamp, quality, s->flags) == 0;
+	if (!s->ok)
+		fprintf(stderr, "sdcap: tjCompress2: %s\n", tjGetErrorStr2(handle));
+}
+
+/* Worker number i (from 1) compresses stripe i of every job that has one. */
+static void *stripe_worker(void *data)
+{
+	int i = (int)(intptr_t)data;
+	uint64_t seen = 0;
+	pthread_mutex_lock(&pool.lock);
+	for (;;) {
+		while (!pool.stop && pool.job == seen)
+			pthread_cond_wait(&pool.work, &pool.lock);
+		if (pool.stop)
+			break;
+		seen = pool.job;
+		if (i >= pool.stripes)
+			continue;
+		pthread_mutex_unlock(&pool.lock);
+		compress_stripe(pool.tj[i - 1], &pool.stripe[i]);
+		pthread_mutex_lock(&pool.lock);
+		if (--pool.pending == 0)
+			pthread_cond_signal(&pool.done);
+	}
+	pthread_mutex_unlock(&pool.lock);
+	return NULL;
+}
+
+static void start_stripe_workers(int count)
+{
+	for (int i = 0; i < count; i++) {
+		pool.tj[i] = tjInitCompress();
+		if (!pool.tj[i])
+			die("tjInitCompress failed");
+		if (pthread_create(&pool.threads[i], NULL, stripe_worker, (void *)(intptr_t)(i + 1)) != 0)
+			die("pthread_create failed");
+		pool.workers++;
+	}
+}
+
+static void stop_stripe_workers(void)
+{
+	pthread_mutex_lock(&pool.lock);
+	pool.stop = true;
+	pthread_cond_broadcast(&pool.work);
+	pthread_mutex_unlock(&pool.lock);
+	for (int i = 0; i < pool.workers; i++) {
+		pthread_join(pool.threads[i], NULL);
+		tjDestroy(pool.tj[i]);
+	}
+}
+
+/* Compress the first n of pool.stripe[] in parallel; returns when all are done. */
+static void compress_stripes(int n)
+{
+	if (n > 1) {
+		pthread_mutex_lock(&pool.lock);
+		pool.stripes = n;
+		pool.pending = n - 1;
+		pool.job++;
+		pthread_cond_broadcast(&pool.work);
+		pthread_mutex_unlock(&pool.lock);
+	}
+	compress_stripe(tj, &pool.stripe[0]);
+	if (n > 1) {
+		pthread_mutex_lock(&pool.lock);
+		while (pool.pending)
+			pthread_cond_wait(&pool.done, &pool.lock);
+		pthread_mutex_unlock(&pool.lock);
+	}
 }
 
 /* ---- H.264 ---- */
@@ -850,31 +990,50 @@ static bool encode_frame(struct buffer *buffer, struct rect r, bool full, double
 	}
 	int32_t rw = x1 - x0, rh = y1 - y0;
 
-	// Locate the top-left of the rectangle inside the buffer.
 	int flags = TJFLAG_FASTDCT;
-	const uint8_t *src;
-	if (buffer->y_invert) {
-		src = buffer->data + (size_t)(H - y1) * buffer->stride + x0 * 4;
+	if (buffer->y_invert)
 		flags |= TJFLAG_BOTTOMUP;
-	} else {
-		src = buffer->data + (size_t)y0 * buffer->stride + x0 * 4;
+
+	int32_t edge[MAX_PARTS + 1];
+	int n = split_stripes(rw, rh, jpeg_parts, edge);
+	for (int i = 0; i < n; i++) {
+		/* Locate the first row of the stripe in memory inside the buffer. */
+		int32_t row = buffer->y_invert ? H - (y0 + edge[i + 1]) : y0 + edge[i];
+		pool.stripe[i] = (struct stripe){
+			.src = buffer->data + (size_t)row * buffer->stride + x0 * 4,
+			.width = rw,
+			.height = edge[i + 1] - edge[i],
+			.pitch = buffer->stride,
+			.format = pixel_format(buffer->format),
+			.flags = flags,
+		};
 	}
 
 	double t_captured = now_ms();
-	unsigned char *jpeg = NULL;
+	compress_stripes(n);
+	bool encoded = true;
 	unsigned long jpeg_len = 0;
-	if (tjCompress2(tj, src, rw, buffer->stride, rh, pixel_format(buffer->format), &jpeg,
-			&jpeg_len, subsamp, quality, flags) != 0) {
-		fprintf(stderr, "sdcap: tjCompress2: %s\n", tjGetErrorStr2(tj));
-		tjFree(jpeg);
-		return emit(NULL, 0, W, H, 0, 0, 0, 0);
+	for (int i = 0; i < n; i++) {
+		encoded = encoded && pool.stripe[i].ok;
+		jpeg_len += pool.stripe[i].len;
 	}
-	if (debug_timing)
-		fprintf(stderr, "sdcap: capture+diff %.1f ms (%d identical skipped), encode %.1f ms, %dx%d, %lu bytes\n",
-			t_captured - t_start, skipped, now_ms() - t_captured, rw, rh, jpeg_len);
-	*sent = true;
-	bool ok = emit(jpeg, jpeg_len, W, H, x0, y0, rw, rh);
-	tjFree(jpeg);
+
+	bool ok = true;
+	if (!encoded) {
+		ok = emit(NULL, 0, W, H, 0, 0, 0, 0);
+	} else {
+		if (debug_timing)
+			fprintf(stderr, "sdcap: capture+diff %.1f ms (%d identical skipped), encode %.1f ms, %dx%d, %lu bytes, %d parts\n",
+				t_captured - t_start, skipped, now_ms() - t_captured, rw, rh, jpeg_len, n);
+		*sent = true;
+		for (int i = 0; ok && i < n; i++) {
+			const struct stripe *s = &pool.stripe[i];
+			ok = emit_part(i < n - 1 ? SDCM_MAGIC : SDCF_MAGIC, s->jpeg, s->len, W, H, x0,
+				       y0 + edge[i], rw, s->height);
+		}
+	}
+	for (int i = 0; i < n; i++)
+		tjFree(pool.stripe[i].jpeg);
 	return ok;
 }
 
@@ -1071,8 +1230,16 @@ static void serve_requests(void)
 int main(int argc, char **argv)
 {
 	if (argc < 2) {
-		fprintf(stderr, "usage: %s <output-name> [quality] [subsampling] [jpeg|h264]\n", argv[0]);
+		fprintf(stderr, "usage: %s <output-name> [quality] [subsampling] [jpeg|h264] [parts]\n",
+			argv[0]);
 		return 2;
+	}
+	if (argc > 5) {
+		if ((argv[5][0] != '1' && argv[5][0] != '0' + MAX_PARTS) || argv[5][1]) {
+			fprintf(stderr, "sdcap: parts must be 1 or %d, not '%s'\n", MAX_PARTS, argv[5]);
+			return 2;
+		}
+		jpeg_parts = argv[5][0] - '0';
 	}
 	if (argc > 2)
 		quality = atoi(argv[2]);
@@ -1088,6 +1255,8 @@ int main(int argc, char **argv)
 	tj = tjInitCompress();
 	if (!tj)
 		die("tjInitCompress failed");
+	if (!use_h264)
+		start_stripe_workers(jpeg_parts - 1);
 
 	capture_wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
 	main_wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
@@ -1113,6 +1282,7 @@ int main(int argc, char **argv)
 	wake(capture_wake);
 	pthread_join(thread, NULL);
 
+	stop_stripe_workers();
 	tjDestroy(tj);
 	h264_close();
 	free(enc.out);

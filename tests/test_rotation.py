@@ -325,7 +325,7 @@ class Visibility(Base):
         session = self.session(transport)
         with self.assertNoLogs("sidedisplay", "WARNING"):
             session.ping_loop()
-        self.assertFalse(transport.was_shut_down.is_set())
+        self.assertTrue(transport.was_shut_down.is_set())     # as after every failed send
 
     def test_pings_go_on(self):
         session, transport = self.recording()

@@ -61,6 +61,9 @@ T_AUDIO = 14
 
 COMPRESSION_MJPEG = 3
 COMPRESSION_H264 = 4
+MAX_PARTS = 4  # FRAMEBUFFER messages of a split frame: exactly this many, else one
+SDCF_MAGIC = 0x46434453  # sdcap: the last or only part of a frame
+SDCM_MAGIC = 0x4D434453  # sdcap: more parts follow
 DISCONNECT_H264_INIT_FAILED = 1
 DISCONNECT_H264_FAILED = 2
 PING_ECHO_REQUEST = 1
@@ -461,28 +464,42 @@ class VirtualMonitor:
 # --------------------------------------------------------------------------
 
 class Capturer:
-    def __init__(self, output, quality, subsampling, codec):
+    def __init__(self, output, quality, subsampling, codec, parts=MAX_PARTS):
         self.codec = codec
         self.interrupted = False
-        self.proc = subprocess.Popen([SDCAP, output, str(quality), str(subsampling), codec],
-                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        argv = [SDCAP, output, str(quality), str(subsampling), codec]
+        if codec == "jpeg":
+            argv.append(str(parts))
+        self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 
     def grab(self, full):
         """Returns (data, out_w, out_h, x, y, w, h); data is b'' on capture failure.
 
+        If a JPEG frame is split, the seven values describe its last part and the parts
+        before it follow, in order, as further elements (data, x, y, w, h).
+
         full: JPEG encodes the whole output, H.264 emits an IDR frame."""
         self.proc.stdin.write(b"F" if full else b"D")
         self.proc.stdin.flush()
-        hdr = self.proc.stdout.read(32)
-        if len(hdr) != 32:
-            raise EOFError("sdcap exited")
-        magic, length, ow, oh, x, y, w, h = struct.unpack("<8I", hdr)
-        if magic != 0x46434453:
-            raise EOFError("sdcap protocol error")
-        jpeg = self.proc.stdout.read(length) if length else b""
-        if len(jpeg) != length:
-            raise EOFError("sdcap exited")
-        return jpeg, ow, oh, x, y, w, h
+        earlier = []
+        while True:
+            hdr = self.proc.stdout.read(32)
+            if len(hdr) != 32:
+                raise EOFError("sdcap exited")
+            magic, length, ow, oh, x, y, w, h = struct.unpack("<8I", hdr)
+            more = magic == SDCM_MAGIC
+            # A failure is a single empty answer: no part of a split frame is empty.
+            if (magic not in (SDCF_MAGIC, SDCM_MAGIC)
+                    or (more and len(earlier) == MAX_PARTS - 1)
+                    or (not more and len(earlier) not in (0, MAX_PARTS - 1))
+                    or (not length and (more or earlier))):
+                raise EOFError("sdcap protocol error")
+            jpeg = self.proc.stdout.read(length) if length else b""
+            if len(jpeg) != length:
+                raise EOFError("sdcap exited")
+            if not more:
+                return (jpeg, ow, oh, x, y, w, h, *earlier)
+            earlier.append((jpeg, x, y, w, h))
 
     def interrupt(self):
         """Make a grab() in progress fail. Unlike close(), safe to call from any thread."""
@@ -895,6 +912,7 @@ class Session:
         self.flow = threading.Condition()
         self.closed = False
         self.sent_times = collections.deque()  # send time of every unacknowledged frame
+        self.sending = False    # the newest of them is still being sent; guarded by flow
         self.rtts = []
         self.playing = threading.Event()
         self.playing.set()
@@ -929,7 +947,21 @@ class Session:
     # ---- sending ----
     def send(self, header, payload=b""):
         with self.send_lock:
-            self.transport.send(header, payload)
+            self.transmit([(header, payload)])
+
+    def transmit(self, messages):
+        """Send (header, payload) messages. The caller holds send_lock.
+
+        A failure may leave half a message or frame in the stream, so the connection is shut
+        down before anyone else can get the lock and write behind it."""
+        try:
+            for hd, payload in messages:
+                self.transport.send(hd, payload)
+        except BaseException as e:
+            if not self.stop.is_set():  # reported here: the reader may end the session first
+                log.warning("cannot send to %s (%s), closing", self.transport.peer, e)
+            self.shutdown_socket()
+            raise
 
     def send_visibility(self, visible):
         h = header(T_VISIBILITY)
@@ -950,18 +982,28 @@ class Session:
         try:
             getattr(self.transport, "send_last", self.transport.send)(h)
         except OSError:
-            pass
+            self.shutdown_socket()  # as in transmit()
         finally:
             self.send_lock.release()
 
     def send_frame(self, data, ow, oh, x, y, w, h, compression, quality, subsampling,
-                   generation, full):
-        """Send and record a frame of that generation; False if it must not be sent any more."""
-        hd = header(T_FRAMEBUFFER, len(data))
-        struct.pack_into("<iii", hd, 8, ow, oh, ow * 4)              # width, height, pitch
-        struct.pack_into("<iiii", hd, 24, x, y, x + w, y + h)        # update rectangle
-        struct.pack_into("<iii", hd, 40, compression, subsampling, quality)
-        struct.pack_into("<i", hd, 64, 0)                            # last fragment
+                   generation, full, earlier=()):
+        """Send and record a frame of that generation; False if it must not be sent any more.
+
+        earlier: the parts (data, x, y, w, h) of a split frame that go before the one given
+        by the other arguments. The viewer acknowledges the frame as a whole."""
+        # The viewer draws and acknowledges on flag 0, and on every fourth message with flag 1
+        # of the connection; flag 0 does not restart that count. So all four parts of a split
+        # frame carry 1: a last part with 0 would let the count drift from frame to frame.
+        flag = int(bool(earlier))
+        messages = []
+        for part, px, py, pw, ph in [*earlier, (data, x, y, w, h)]:
+            hd = header(T_FRAMEBUFFER, len(part))
+            struct.pack_into("<iii", hd, 8, ow, oh, ow * 4)              # width, height, pitch
+            struct.pack_into("<iiii", hd, 24, px, py, px + pw, py + ph)  # update rectangle
+            struct.pack_into("<iii", hd, 40, compression, subsampling, quality)
+            struct.pack_into("<i", hd, 64, flag)                         # 0: whole frame
+            messages.append((hd, part))
         # Checked only once it is this frame's turn: waiting for a ping may take long enough
         # for a pause and play. Lock order: send_lock, then flow; nothing waits the other way.
         with self.send_lock:
@@ -976,8 +1018,19 @@ class Session:
                     self.sent_times.clear()
                     self.next_probe = now + PROBE_INTERVAL
                 self.sent_times.append(now)
-            self.transport.send(hd, data)  # without flow: the receive thread needs it
+                self.sending = True
+            try:
+                self.transmit(messages)  # without flow: the receive thread needs it
+            finally:
+                with self.flow:
+                    self.sending = False
         return True
+
+    def forget_frames(self):
+        """Stop waiting for acks, except for a frame still being sent: the viewer cannot have
+        dropped or acknowledged that one yet. The caller holds flow."""
+        while len(self.sent_times) > self.sending:
+            self.sent_times.popleft()
 
     # ---- main loop ----
     def run(self):
@@ -1080,7 +1133,7 @@ class Session:
             else:
                 self.request_full_frame(stale=True)
                 with self.flow:
-                    self.sent_times.clear()  # the viewer may have dropped these frames
+                    self.forget_frames()  # the viewer may have dropped them
                     self.next_probe = 0.0
                     self.playing.set()
                     self.flow.notify_all()
@@ -1131,6 +1184,8 @@ class Session:
         if codec == "auto":
             wants_h264 = preferred_comp in (4, 5)  # H.264 or "choose best"
             codec = "h264" if wants_h264 and instance not in _h264_failed else "mjpeg"
+        # The viewer shears JPEGs of odd width, and a rotation turns the height into the width.
+        width, height = max(2, width & ~1), max(2, height & ~1)
         params = (width, height, quality, subsampling, fps, codec)
 
         with self.state_lock:
@@ -1264,7 +1319,7 @@ class Session:
                 self.stream_params = params
                 self.generation += 1
             with self.flow:
-                self.sent_times.clear()
+                self.forget_frames()
                 self.next_probe = 0.0
                 self.flow.notify_all()
         if self.threads:
@@ -1302,7 +1357,7 @@ class Session:
                 self.ack_lost = True
                 self.ack_timeouts += 1
                 self.next_probe = now
-                self.sent_times.clear()
+                self.forget_frames()
                 self.flow.notify_all()
                 log.warning("viewer stopped acknowledging frames, probing with full frames")
             elif now < self.next_probe:
@@ -1392,7 +1447,8 @@ class Session:
                             self.need_full.set()
                             produced = False
                             cap = self.capturer = Capturer(self.monitor_name, quality,
-                                                           subsampling, codec)
+                                                           subsampling, codec,
+                                                           self.args.jpeg_parts)
                         h264 = cap.codec == "h264"
                         full = (probe or self.need_full.is_set()
                                 or (self.args.full_frames and not h264))
@@ -1400,7 +1456,7 @@ class Session:
                         self.delta_grab = not full
                         generation = self.generation
                         transform = self.monitor.transform
-                    jpeg, ow, oh, x, y, w, h = cap.grab(full)
+                    jpeg, ow, oh, x, y, w, h, *earlier = cap.grab(full)
                 except (EOFError, ValueError, OSError) as e:
                     self.need_full.set()
                     interrupted = cap is not None and cap.interrupted
@@ -1450,11 +1506,11 @@ class Session:
                                     ow, oh)
                 if not self.send_frame(jpeg, ow, oh, x, y, w, h,
                                        COMPRESSION_H264 if h264 else COMPRESSION_MJPEG,
-                                       quality, subsampling, generation, full):
+                                       quality, subsampling, generation, full, earlier):
                     self.need_full.set()  # a skipped delta frame would be missing
                     continue
                 n_frames += 1
-                n_bytes += len(jpeg)
+                n_bytes += len(jpeg) + sum(len(part[0]) for part in earlier)
                 now = time.monotonic()
                 if now - t_stat >= 5:
                     with self.flow:
@@ -1489,12 +1545,8 @@ class Session:
                 if time.monotonic() >= next_ping:
                     self.send_ping()
                     next_ping = time.monotonic() + PING_INTERVAL
-            except OSError as e:
-                # E.g. a USB write timeout: nothing else may notice that the link is dead.
-                if not self.stop.is_set():
-                    log.warning("cannot send to %s (%s), closing", self.transport.peer, e)
-                    self.shutdown_socket()
-                break
+            except OSError:
+                break  # transmit() has ended the connection
 
     def watch_loop(self):
         """Timeouts that must fire while other threads are blocked. Never sends."""
@@ -1716,6 +1768,9 @@ def parse_args(argv=None):
                         "accessory mode (default), or switch all of them")
     p.add_argument("--full-frames", action="store_true",
                    help="always send whole frames instead of damaged rectangles")
+    p.add_argument("--jpeg-parts", type=int, choices=(1, MAX_PARTS), default=MAX_PARTS,
+                   help="split large JPEG frames into this many parts, which the viewer "
+                        "decodes in parallel (default 4; 1 disables)")
     p.add_argument("--no-discovery", action="store_true", help="do not answer UDP discovery")
     p.add_argument("--approval", choices=["ask", "remember", "off"], default="ask",
                    help="confirm network viewers on the desktop every time (default), once per "

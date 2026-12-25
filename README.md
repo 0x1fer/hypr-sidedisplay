@@ -93,6 +93,8 @@ Options:
 --window 3              frames sent ahead of the device's acknowledgements
                         (try 4-5 on high-latency Wi-Fi)
 --full-frames           always send whole frames (MJPEG)
+--jpeg-parts 4          1 or 4: split large MJPEG frames into 4 parts, which
+                        the device decodes in parallel; 1 disables
 --no-usb                do not accept devices over USB
 --usb-devices ask       ask | all: confirm new USB devices, or switch every Android device
                         (see Security)

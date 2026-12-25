@@ -32,7 +32,8 @@ def wait_until(predicate, timeout=3.0, what="condition"):
 
 def make_args(**overrides):
     values = dict(approval="ask", view_only=False, quality=None, subsampling=None, fps=None,
-                  window=3, codec="auto", full_frames=False, position="auto-right", scale=1.0)
+                  window=3, codec="auto", full_frames=False, position="auto-right", scale=1.0,
+                  jpeg_parts=4)
     values.update(overrides)
     return argparse.Namespace(**values)
 
@@ -130,8 +131,8 @@ class FakeCapturer:
     instances = []
     hypr = None                       # the FakeHypr that knows the outputs
 
-    def __init__(self, output, quality, subsampling, codec):
-        self.codec, self.quality = codec, quality
+    def __init__(self, output, quality, subsampling, codec, parts=4):
+        self.codec, self.quality, self.parts = codec, quality, parts
         width, height, transform = self.hypr.outputs.get(output, (800, 600, 0))
         self.width, self.height = (height, width) if transform % 2 else (width, height)
         self.released = threading.Event()
@@ -196,6 +197,7 @@ class FakeTransport:
         self.sent = []                    # header types
         self.frames = []                  # framebuffer payloads
         self.sizes = []                   # framebuffer (width, height)
+        self.rects = []                   # framebuffer (flag, left, top, right, bottom)
         self.was_shut_down = threading.Event()
         self.closed = False
 
@@ -204,6 +206,8 @@ class FakeTransport:
         if htype == sd.T_FRAMEBUFFER:
             self.sizes.append(struct.unpack_from("<ii", header, 8))
             self.frames.append(payload)
+            self.rects.append((struct.unpack_from("<i", header, 64)[0],
+                               *struct.unpack_from("<iiii", header, 24)))
         self.sent.append(htype)
 
     def shutdown(self):
@@ -222,6 +226,25 @@ def tcp_pair():
     return client, server, addr
 
 
+class ViewerRule:
+    """When the viewer draws and acknowledges; n lives as long as the connection."""
+
+    def __init__(self):
+        self.n = 0
+        self.pending = []
+
+    def take(self, flag, part):
+        """The parts drawn (and acknowledged, once) on receiving this one, or None."""
+        self.pending.append(part)
+        draw = not flag or self.n % 4 == 3
+        if flag:
+            self.n += 1
+        if not draw:
+            return None
+        drawn, self.pending = self.pending, []
+        return drawn
+
+
 class Viewer:
     """A loopback TCP client connected to a running Session."""
 
@@ -232,6 +255,7 @@ class Viewer:
             self.transport.trusted = True
         self.session = sd.open_session(self.transport, args, gate)
         self.sent_bytes = 0
+        self.rule = ViewerRule()
         self.thread = None
         if self.session:
             self.thread = threading.Thread(target=self.session.run, daemon=True)
@@ -247,6 +271,11 @@ class Viewer:
 
     def read(self):
         """Next message type from the server, or None once it closed the connection."""
+        message = self.read_message()
+        return message and struct.unpack_from("<i", message[0])[0]
+
+    def read_message(self):
+        """Next (header, payload) from the server, or None once it closed the connection."""
         def exact(n):
             data = b""
             while len(data) < n:
@@ -256,11 +285,30 @@ class Viewer:
                 data += chunk
             return data
         try:
-            htype, length = struct.unpack_from("<iI", exact(sd.HEADER_SIZE))
-            exact(length)
+            header = exact(sd.HEADER_SIZE)
+            return header, exact(struct.unpack_from("<I", header, 4)[0])
         except ConnectionError:
             return None
-        return htype
+
+    def read_frame(self):
+        """What the viewer draws next, as a list of parts (flag, rectangle, payload),
+        acknowledged like the viewer does (see ViewerRule). Messages before the first part
+        are skipped; none may come between the parts."""
+        while True:
+            message = self.read_message()
+            if message is None:
+                raise AssertionError(f"connection closed after {len(self.rule.pending)} parts")
+            header, payload = message
+            htype = struct.unpack_from("<i", header)[0]
+            if htype != sd.T_FRAMEBUFFER:
+                if self.rule.pending:
+                    raise AssertionError(f"message {htype} between the parts of a frame")
+                continue
+            flag = struct.unpack_from("<i", header, 64)[0]
+            drawn = self.rule.take(flag, (flag, struct.unpack_from("<iiii", header, 24), payload))
+            if drawn:
+                self.send(bytes(sd.header(sd.T_FRAMEBUFFER_ACK)))
+                return drawn
 
     def read_until(self, wanted):
         seen = []

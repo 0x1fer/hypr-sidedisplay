@@ -45,8 +45,8 @@ The viewer accepts a payload from the server only on FRAMEBUFFER (and AUDIO).
 
 1. The viewer connects and sends IDENTIFICATION with a 334-byte payload.
 2. The server sends VISIBILITY(1); the viewer starts showing the display.
-3. The server sends FRAMEBUFFER messages; the viewer answers every rendered frame with
-   FRAMEBUFFER_ACK.
+3. The server sends FRAMEBUFFER messages; the viewer answers every rendered frame (which may
+   consist of several messages, see below) with FRAMEBUFFER_ACK.
 4. The server sends PING (offset 12 = 1, echo request) periodically; the viewer replies with
    PING (offset 12 = 2). The viewer gives up after about 20 s without VISIBILITY,
    FRAMEBUFFER or PING.
@@ -89,12 +89,27 @@ Payload: bytes 0–77 instance GUID, 78–333 device model, both ASCII stored as
 | 40 | compression: 3 MJPEG, 4 H.264 |
 | 44 | subsampling (as in IDENTIFICATION) |
 | 48 | quality 1–100 (must be valid for MJPEG and H.264) |
-| 64 | fragment flag: 0 = last or only part |
+| 64 | fragment flag: 0 = whole frame, 1 = one of the four parts of a split frame |
 
-**MJPEG:** the payload is one baseline JPEG that the viewer draws at (left, top) into a
+**Split frames (MJPEG):** a frame is either one FRAMEBUFFER message with flag 0, or exactly
+**4** consecutive messages, all four with flag 1. Each part has its own update rectangle and its
+own complete JPEG. The viewer decodes the parts in parallel, draws once and sends **one**
+FRAMEBUFFER_ACK for the whole frame. hypr-sidedisplay splits large rectangles into horizontal
+stripes and sends no other message between the parts.
+
+Observed viewer behaviour: it counts the messages with flag 1, starting at 0 and for as long
+as the connection lasts. A message with flag 0 makes it decode everything pending, draw and
+acknowledge, without changing the count. A message with flag 1 does the same only if the count
+modulo 4 is 3, and then increments the count in either case. So every fourth flagged message
+completes a frame, and flag 0 does not reset the count. Any other number of flagged parts per
+frame shifts it: the viewer then draws half frames and sends extra ACKs, which upsets flow
+control and lets frames queue up on the device.
+
+**MJPEG:** the payload of each message is one baseline JPEG that the viewer draws at (left, top) into a
 persistent texture, so partial rectangles work. The viewer uses RGB565 bitmaps and keeps the
 default 4-byte row alignment when uploading them: rectangles with an odd width come out
-sheared. hypr-sidedisplay snaps rectangles to the 16×16 JPEG block grid.
+sheared. hypr-sidedisplay snaps rectangles to the 16×16 JPEG block grid and rounds the display
+size down to even numbers.
 
 **Flow control:** the viewer queues frames in order without dropping any and acknowledges
 each one after rendering, so several frames may be in flight. Waiting for every ACK before
