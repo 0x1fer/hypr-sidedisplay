@@ -5,6 +5,8 @@ A display server compatible with the spacedesk Android viewer app:
 
   * answers the viewer's UDP discovery broadcast on port 28252,
   * accepts the viewer over TCP or USB (Android Open Accessory, see usb_aoa.py),
+  * asks on the desktop before a network viewer gets the screen or may send input, and
+    before a newly plugged in Android device is switched into accessory mode,
   * creates a headless Hyprland output with the viewer's resolution,
   * streams it as MJPEG or H.264 (captured and encoded by the sdcap helper),
   * injects the viewer's touch and keyboard events through uinput.
@@ -15,19 +17,25 @@ See PROTOCOL.md for the wire format.
 import argparse
 import collections
 import fcntl
+import html
 import itertools
 import json
 import logging
+import math
 import os
 import select
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
+import tempfile
+import termios
 import threading
 import time
+import unicodedata
 
 PORT = 28252
 HEADER_SIZE = 128
@@ -56,8 +64,59 @@ COMPRESSION_H264 = 4
 DISCONNECT_H264_INIT_FAILED = 1
 DISCONNECT_H264_FAILED = 2
 PING_ECHO_REQUEST = 1
+PING_ECHO_REPLY = 2
 STREAM_PAUSE = 1
 STREAM_PLAY = 2
+
+# Viewer messages that act on the desktop; dropped until the connection is approved.
+INPUT_TYPES = frozenset({T_INPUT_MOUSE, T_INPUT_KEYBOARD, T_INPUT_TOUCH, T_INPUT_PEN})
+
+# Connection approval and limits for untrusted (network) viewers. Times are in seconds.
+NOTIFY_SEND = "notify-send"
+APPROVAL_TIMEOUT = 30.0
+PING_INTERVAL = 2.0
+IDENT_TIMEOUT = 10.0
+DENY_COOLDOWN = 60.0
+ABANDON_WINDOW = 60.0  # two prompts abandoned within this time start the cool-down
+MAX_UNAPPROVED = 16
+MAX_UNAPPROVED_PER_IP = 4
+MAX_PROMPTS = 3
+MAX_PROMPTS_PER_IP = 1
+MAX_DENIED_RECORDS = 1024
+MAX_TRUSTED = 100
+MAX_STATE_BYTES = 65536  # larger trusted.json or usb.json files are ignored
+MAX_PAYLOAD_UNAPPROVED = 4096
+MAX_PAYLOAD = 1024 * 1024
+
+# Recovery and teardown. Times are in seconds.
+ACK_TIMEOUT = 1.0        # frames are owed an acknowledgement and none arrives
+PROBE_INTERVAL = 2.0     # full frames sent to a viewer that stopped acknowledging
+SILENCE_TIMEOUT = 30.0   # no byte from a TCP viewer that used to answer pings
+WATCH_INTERVAL = 0.1
+INPUT_SETTLE = 0.3
+RESTART_WINDOW = 30.0    # more than MAX_RESTARTS capture helper deaths in it end the session
+MAX_RESTARTS = 3
+SHAPE_RETRY_DELAY = 0.1  # before a new capturer if frames still have the old orientation
+MAX_SHAPE_RETRIES = 10
+DISCONNECT_TIMEOUT = 0.5
+CLOSE_TIMEOUT = 6.0      # longer than the 5 s USB write timeout
+SHUTDOWN_TIMEOUT = 5.0   # for all session threads together
+FAREWELL_WAIT = 1.5      # at shutdown, for all farewells together
+REMOVAL_WAIT = 6.0       # at shutdown, for all monitor removals together
+HYPR_TIMEOUT = 5.0
+HYPR_REMOVE_TIMEOUT = 2.0
+USB_STOP_TIMEOUT = 4.0   # for the USB watcher to close its prompt
+
+# Kernel liveness checks of TCP viewers (seconds, probes, milliseconds).
+KEEPALIVE_IDLE = 10
+KEEPALIVE_INTERVAL = 5
+KEEPALIVE_COUNT = 4
+TCP_USER_TIMEOUT_MS = 30000
+MAX_KEY_QUEUE = 256
+WTYPE_TIMEOUT = 5.0
+DISCOVERY_RETRY = 0.2
+DISCOVERY_LOG_INTERVAL = 60.0
+MAX_DISCOVERY_SEEN = 1024
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SDCAP = os.path.join(HERE, "build", "sdcap")
@@ -75,21 +134,20 @@ def header(htype, payload_len=0):
     return h
 
 
-def recv_exact(sock, n):
-    buf = bytearray(n)
-    view = memoryview(buf)
-    got = 0
-    while got < n:
-        r = sock.recv_into(view[got:], n - got)
-        if r == 0:
-            raise ConnectionError("peer closed connection")
-        got += r
-    return bytes(buf)
-
-
 def utf16_field(raw):
     """Decode the viewer's ASCII-in-UTF16 identification strings."""
     return raw.decode("utf-16-le", "ignore").split("\x00", 1)[0].strip()
+
+
+def clean_text(text, limit=40):
+    """Make a string from the network safe to log and to show in a notification.
+
+    Drops control, format (including bidirectional overrides) and unassigned characters,
+    and backslashes, which notify-send would expand as escape sequences."""
+    text = "".join(" " if c.isspace() else c for c in text)
+    text = "".join(c for c in text if unicodedata.category(c)[0] != "C" and c != "\\")
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[:limit] + "..."
 
 
 # --------------------------------------------------------------------------
@@ -121,6 +179,14 @@ MAX_SLOTS = 10
 class UInputDevice:
     def __init__(self, name, keys=(), abs_axes=(), props=()):
         self.fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+        try:
+            self._setup(name, keys, abs_axes, props)
+        except BaseException:
+            os.close(self.fd)
+            raise
+        self.lock = threading.Lock()
+
+    def _setup(self, name, keys, abs_axes, props):
         fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_SYN)
         if keys:
             fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_KEY)
@@ -139,7 +205,6 @@ class UInputDevice:
         dev += struct.pack("<64i", *absmax) + bytes(64 * 4 * 3)
         os.write(self.fd, dev)
         fcntl.ioctl(self.fd, UI_DEV_CREATE)
-        self.lock = threading.Lock()
 
     def emit(self, events):
         data = b"".join(struct.pack("<qqHHi", 0, 0, t, c, v) for t, c, v in events)
@@ -219,38 +284,119 @@ ANDROID_TO_LINUX.update(zip(range(29, 55), [30, 48, 46, 32, 18, 33, 34, 35, 23, 
 
 
 class Keyboard:
+    """Keys (uinput) and characters (wtype), applied in order by one worker thread."""
+
     def __init__(self, name):
         self.dev = UInputDevice(name, keys=sorted(set(ANDROID_TO_LINUX.values())))
         self.wtype = shutil.which("wtype")
+        self.cond = threading.Condition()
+        self.queue = collections.deque()  # str: text to type; tuple: (key code, value) pairs
+        self.held = set()                 # keys whose press was queued and release was not
+        self.pressed = set()              # keys that are down on the device
+        self.closing = False
+        self.dropping = False
+        self.worker = threading.Thread(target=self.run, daemon=True)
+        try:
+            self.worker.start()
+        except BaseException:
+            self.dev.close()
+            raise
 
     def key(self, android_code, flags, unicode_char):
         if flags == 4:  # soft keyboard sent a unicode character
-            ch = chr(unicode_char) if 0 < unicode_char < 0x110000 else ""
-            if ch and self.wtype:
-                subprocess.Popen([self.wtype, "--", ch])
+            # Surrogates cannot be passed to a program.
+            valid = 0 < unicode_char < 0x110000 and not 0xD800 <= unicode_char < 0xE000
+            if valid and self.wtype:
+                self.put(chr(unicode_char))
             return
         code = ANDROID_TO_LINUX.get(android_code)
         if code is None:
             log.debug("unmapped android keycode %d", android_code)
             return
         if flags == 0:
-            self.dev.emit([(EV_KEY, code, 1)])
+            self.put(((code, 1),))
         elif flags == 2:
-            self.dev.emit([(EV_KEY, code, 0)])
+            self.put(((code, 0),))
         else:  # 0x8000 / 0x10000: complete key stroke
-            self.dev.emit([(EV_KEY, code, 1)])
-            self.dev.emit([(EV_KEY, code, 0)])
+            self.put(((code, 1), (code, 0)))
+
+    def put(self, item):
+        with self.cond:
+            if self.closing:
+                return
+            single = item[0] if isinstance(item, tuple) and len(item) == 1 else None
+            # A queued or applied press must always get its release.
+            release = single is not None and single[1] == 0 and single[0] in self.held
+            if len(self.queue) >= MAX_KEY_QUEUE and not release:
+                if not self.dropping:
+                    log.warning("keyboard input arrives too fast, dropping keys")
+                self.dropping = True
+                return
+            self.dropping = False
+            if single is not None:
+                (self.held.add if single[1] else self.held.discard)(single[0])
+            self.queue.append(item)
+            self.cond.notify()
+
+    def run(self):
+        while True:
+            with self.cond:
+                self.cond.wait_for(lambda: self.queue or self.closing)
+                if self.closing:
+                    return
+                item = self.queue.popleft()
+                while isinstance(item, str) and self.queue and isinstance(self.queue[0], str):
+                    item += self.queue.popleft()
+            try:
+                if isinstance(item, str):
+                    self.type_text(item)
+                else:
+                    for code, value in item:
+                        self.emit(code, value)
+            except (OSError, ValueError) as e:
+                log.warning("keyboard input failed: %s", e)
+
+    def emit(self, code, value):
+        self.dev.emit([(EV_KEY, code, value)])
+        (self.pressed.add if value else self.pressed.discard)(code)
+
+    def type_text(self, text):
+        proc = subprocess.Popen([self.wtype, "--", text], stdin=subprocess.DEVNULL)
+        deadline = time.monotonic() + WTYPE_TIMEOUT
+        while not self.closing and time.monotonic() < deadline:
+            try:
+                proc.wait(0.05)
+                return
+            except subprocess.TimeoutExpired:
+                pass
+        proc.kill()
+        proc.wait()
+        if not self.closing:
+            log.warning("wtype did not finish in time")
 
     def close(self):
-        self.dev.close()
+        with self.cond:
+            self.closing = True
+            self.queue.clear()
+            self.cond.notify_all()
+        self.worker.join(1.0)
+        try:
+            for code in list(self.pressed):
+                self.emit(code, 0)
+        finally:
+            self.dev.close()
 
 
 # --------------------------------------------------------------------------
 # Hyprland virtual monitor
 # --------------------------------------------------------------------------
 
-def hypr(*args, check=True):
-    r = subprocess.run(["hyprctl", *args], capture_output=True, text=True)
+def hypr(*args, check=True, timeout=None):
+    timeout = HYPR_TIMEOUT if timeout is None else timeout
+    try:
+        r = subprocess.run(["hyprctl", *args], capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"hyprctl {' '.join(args)}: no answer within {timeout:g} s") from None
     out = (r.stdout + r.stderr).strip()
     if check and (r.returncode != 0 or out not in ("ok", "")):
         raise RuntimeError(f"hyprctl {' '.join(args)}: {out}")
@@ -261,22 +407,45 @@ def lua_str(s):
     return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+def remove_output(name):
+    """Remove a virtual monitor; a failure is logged, not raised."""
+    try:
+        hypr("output", "remove", name, timeout=HYPR_REMOVE_TIMEOUT)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+        log.error("cannot remove %s: %s", name, " ".join(str(e).split()))
+
+
 class VirtualMonitor:
     def __init__(self, name, width, height, fps, position, scale):
         self.name, self.width, self.height = name, width, height
         self.fps, self.position, self.scale = fps, position, scale
         self.transform = 0
-        hypr("output", "create", "headless", name)
-        self.apply()
+        self.rate_offset = 0  # 0 or 1 Hz above fps, see set_transform()
+        try:
+            hypr("output", "create", "headless", name)
+        except RuntimeError as e:
+            if isinstance(e.__context__, subprocess.TimeoutExpired):
+                self.remove()  # Hyprland may have created it nevertheless
+            raise
+        try:
+            self.apply()
+        except BaseException:
+            self.remove()
+            raise
 
     def apply(self):
-        hypr("eval", "hl.monitor({ output = %s, mode = %s, position = %s, scale = %s, transform = %d })"
-             % (lua_str(self.name), lua_str(f"{self.width}x{self.height}@{self.fps}"),
+        hypr("eval",
+             "hl.monitor({ output = %s, mode = %s, position = %s, scale = %s, transform = %d })"
+             % (lua_str(self.name),
+                lua_str(f"{self.width}x{self.height}@{self.fps + self.rate_offset}"),
                 lua_str(self.position), self.scale, self.transform))
 
     def set_transform(self, transform):
         if transform != self.transform:
             self.transform = transform
+            # Hyprland (0.57.2) renews the size of capture sessions only when the mode
+            # changes; after a new transform alone they may keep the old orientation.
+            self.rate_offset ^= 1
             self.apply()
 
     def bind_device(self, device_name):
@@ -284,7 +453,7 @@ class VirtualMonitor:
              % (lua_str(device_name), lua_str(self.name)))
 
     def remove(self):
-        hypr("output", "remove", self.name, check=False)
+        remove_output(self.name)
 
 
 # --------------------------------------------------------------------------
@@ -294,6 +463,7 @@ class VirtualMonitor:
 class Capturer:
     def __init__(self, output, quality, subsampling, codec):
         self.codec = codec
+        self.interrupted = False
         self.proc = subprocess.Popen([SDCAP, output, str(quality), str(subsampling), codec],
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 
@@ -310,7 +480,14 @@ class Capturer:
         if magic != 0x46434453:
             raise EOFError("sdcap protocol error")
         jpeg = self.proc.stdout.read(length) if length else b""
+        if len(jpeg) != length:
+            raise EOFError("sdcap exited")
         return jpeg, ow, oh, x, y, w, h
+
+    def interrupt(self):
+        """Make a grab() in progress fail. Unlike close(), safe to call from any thread."""
+        self.interrupted = True
+        self.proc.kill()
 
     def close(self):
         if self.proc.poll() is None:
@@ -328,17 +505,63 @@ class Capturer:
 # --------------------------------------------------------------------------
 
 class TcpTransport:
+    trusted = False  # anyone on the network can connect: needs approval
+
     def __init__(self, sock, addr):
         self.sock = sock
+        self.ip = addr[0]
         self.peer = f"{addr[0]}:{addr[1]}"
         self.closed = False
+        self.received = 0  # bytes taken out of the socket so far
+        self.last_received = time.monotonic()
+        self.count_lock = threading.Lock()
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        # Keep urgent (out-of-band) data in the stream: otherwise FIONREAD only counts up to
+        # the urgent mark, and arrived() would miss input queued behind it.
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_OOBINLINE, 1)
+        # The kernel ends connections to peers that vanished, whether or not they answer pings.
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        for option, value in ((socket.TCP_KEEPIDLE, KEEPALIVE_IDLE),
+                              (socket.TCP_KEEPINTVL, KEEPALIVE_INTERVAL),
+                              (socket.TCP_KEEPCNT, KEEPALIVE_COUNT),
+                              (socket.TCP_USER_TIMEOUT, TCP_USER_TIMEOUT_MS)):
+            sock.setsockopt(socket.IPPROTO_TCP, option, value)
 
     def send(self, header, payload=b""):
         self.sock.sendall(bytes(header) + payload)
 
+    def send_last(self, header):
+        """Send a farewell only as far as that is possible without waiting for the peer."""
+        self.sock.send(bytes(header), socket.MSG_DONTWAIT)
+
+    def silent_for(self):
+        """Seconds since the peer's last byte; 0 while some are waiting to be read."""
+        with self.count_lock:
+            queued = fcntl.ioctl(self.sock.fileno(), termios.FIONREAD, bytes(4))
+            if struct.unpack("i", queued)[0]:
+                return 0.0
+            return time.monotonic() - self.last_received
+
     def recv_exact(self, n):
-        return recv_exact(self.sock, n)
+        buf = bytearray(n)
+        view = memoryview(buf)
+        got = 0
+        while got < n:
+            self.sock.recv(1, socket.MSG_PEEK)  # wait for data without holding the lock
+            with self.count_lock:
+                r = self.sock.recv_into(view[got:], n - got)
+                self.received += r
+                self.last_received = time.monotonic()
+            if r == 0:
+                raise ConnectionError("peer closed connection")
+            got += r
+        return bytes(buf)
+
+    def arrived(self):
+        """Stream position up to which the peer's data has reached this host."""
+        with self.count_lock:
+            queued = fcntl.ioctl(self.sock.fileno(), termios.FIONREAD, bytes(4))
+            return self.received + struct.unpack("i", queued)[0]
 
     def shutdown(self):
         try:
@@ -349,6 +572,283 @@ class TcpTransport:
     def close(self):
         self.closed = True
         self.sock.close()
+
+
+# --------------------------------------------------------------------------
+# Connection approval
+# --------------------------------------------------------------------------
+
+def default_trusted_file():
+    base = os.environ.get("XDG_STATE_HOME", "")
+    if not os.path.isabs(base):
+        base = os.path.expanduser("~/.local/state")
+    return os.path.join(base, "hypr-sidedisplay", "trusted.json")
+
+
+def check_directory(directory):
+    st = os.lstat(directory)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        raise OSError(f"{directory} is not a directory owned by this user")
+    return st
+
+
+def load_records(path, key, field):
+    """{ID: flag} from a state file that only this user can write, oldest first.
+
+    The file holds {key: [{"id": text, field: bool}, ...]}. Anything else counts as empty."""
+    try:
+        directory = os.path.dirname(path)
+        if check_directory(directory).st_mode & 0o022:
+            raise OSError(f"{directory} is writable by group or others")
+        # O_NONBLOCK: opening a FIFO must not hang.
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+                raise OSError("not a regular file owned by this user")
+            if st.st_mode & 0o022:
+                raise OSError("writable by group or others")
+            with open(fd, "rb", closefd=False) as f:
+                raw = f.read(MAX_STATE_BYTES + 1)
+        finally:
+            os.close(fd)
+        if len(raw) > MAX_STATE_BYTES:
+            raise ValueError("file too large")
+        records = json.loads(raw)[key]
+        if not isinstance(records, list) or not all(
+                isinstance(r, dict) and isinstance(r.get("id"), str)
+                and isinstance(r.get(field), bool) for r in records):
+            raise ValueError("unexpected format")
+        return {r["id"]: r[field] for r in records}
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, KeyError, TypeError, RecursionError) as e:
+        log.warning("ignoring %s: %s", path, e)
+        return {}
+
+
+def save_records(path, key, field, values):
+    """Replace a state file with the newest of values ({ID: flag}); see load_records."""
+    records = [{"id": g, field: v} for g, v in values.items()][-MAX_TRUSTED:]
+    text = json.dumps({key: records})
+    while records and len(text) > MAX_STATE_BYTES:  # ASCII: one byte per character
+        del records[0]
+        text = json.dumps({key: records})
+    directory = os.path.dirname(path)
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    check_directory(directory)
+    os.chmod(directory, 0o700)
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".state-")
+    try:
+        with os.fdopen(fd, "w") as f:
+            os.fchmod(f.fileno(), 0o600)
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+class Gatekeeper:
+    """Limits and memory shared by all untrusted connections, and the USB decisions."""
+
+    def __init__(self, trusted_file=None):
+        self.lock = threading.Lock()
+        self.trusted_file = trusted_file or default_trusted_file()
+        self.usb_file = os.path.join(os.path.dirname(self.trusted_file), "usb.json")
+        self.unapproved = collections.Counter()  # IP -> open, not yet approved connections
+        self.prompts = collections.Counter()     # IP -> pending prompts
+        self.denied = {}                         # IP -> end of cool-down, oldest first
+        self.abandoned = {}                      # IP -> last abandoned prompt, oldest first
+
+    def admit(self, ip):
+        with self.lock:
+            if (sum(self.unapproved.values()) >= MAX_UNAPPROVED
+                    or self.unapproved[ip] >= MAX_UNAPPROVED_PER_IP):
+                return False
+            self.unapproved[ip] += 1
+            return True
+
+    def release(self, ip):
+        with self.lock:
+            self.unapproved[ip] -= 1
+            if self.unapproved[ip] <= 0:
+                del self.unapproved[ip]
+
+    def _expire(self):
+        now = time.monotonic()
+        while self.denied and next(iter(self.denied.values())) <= now:
+            del self.denied[next(iter(self.denied))]
+        while self.abandoned and next(iter(self.abandoned.values())) <= now - ABANDON_WINDOW:
+            del self.abandoned[next(iter(self.abandoned))]
+
+    @staticmethod
+    def _record(records, ip, value):
+        """Add ip as the newest record, forgetting the oldest beyond the limit."""
+        records.pop(ip, None)
+        records[ip] = value
+        while len(records) > MAX_DENIED_RECORDS:
+            del records[next(iter(records))]
+
+    def begin_prompt(self, ip):
+        """Reserve a prompt. Returns None, or the reason why none may be shown."""
+        with self.lock:
+            self._expire()
+            if ip in self.denied:
+                return "rejected recently"
+            if self.prompts[ip] >= MAX_PROMPTS_PER_IP:
+                return "a prompt for this address is already open"
+            if sum(self.prompts.values()) >= MAX_PROMPTS:
+                return "too many open prompts"
+            self.prompts[ip] += 1
+            return None
+
+    def cancel_prompt(self, ip):
+        """Give back a reservation whose prompt was never shown."""
+        with self.lock:
+            self._unreserve(ip)
+
+    def _unreserve(self, ip):
+        """The caller holds the lock."""
+        self.prompts[ip] -= 1
+        if self.prompts[ip] <= 0:
+            del self.prompts[ip]
+
+    def end_prompt(self, ip, allowed):
+        """allowed: the answer, or None if the connection ended before there was one."""
+        with self.lock:  # no new prompt between giving the reservation back and the record
+            self._unreserve(ip)
+            self._expire()
+            # A single dropped connection is free; repeating it would allow endless prompts.
+            repeated = allowed is None and ip in self.abandoned
+            if allowed is None and not repeated:
+                self._record(self.abandoned, ip, time.monotonic())
+                return
+            self.abandoned.pop(ip, None)
+            if not allowed:
+                self._record(self.denied, ip, time.monotonic() + DENY_COOLDOWN)
+
+    def is_trusted(self, guid, with_input):
+        """Whether the device was approved, for input too if with_input is set."""
+        with self.lock:
+            devices = load_records(self.trusted_file, "trusted", "input")
+        may_input = devices.get(guid) if guid else None
+        return may_input is not None and (may_input or not with_input)
+
+    def remember(self, guid, with_input):
+        if not guid:
+            return
+        with self.lock:
+            devices = load_records(self.trusted_file, "trusted", "input")
+            devices.pop("", None)
+            with_input = devices.pop(guid, False) or with_input  # never downgrade
+            devices[guid] = with_input
+            try:
+                save_records(self.trusted_file, "trusted", "input", devices)
+            except OSError as e:
+                log.warning("cannot remember device: %s", e)
+
+    # ---- USB devices (see usb_aoa.UsbWatcher) ----
+    def usb_decision(self, device_id):
+        """True: use it as a display, False: never, None: the user has not decided."""
+        with self.lock:
+            return load_records(self.usb_file, "devices", "allow").get(device_id)
+
+    def remember_usb(self, device_id, allow):
+        with self.lock:
+            devices = load_records(self.usb_file, "devices", "allow")
+            devices.pop(device_id, None)
+            devices[device_id] = allow
+            try:
+                save_records(self.usb_file, "devices", "allow", devices)
+            except OSError as e:
+                log.warning("cannot remember USB device: %s", e)
+
+    def ask_usb(self, label, cancel):
+        """Ask whether to use a USB device; returns like usb_decision, None meaning not now."""
+        name = clean_text(label) or "unknown device"
+        answer = run_prompt("USB device connected", f"Use {html.escape(name)} as a display?",
+                            {"allow": "Use as display", "never": "Never for this device"}, cancel)
+        if answer is None:
+            return None  # cancelled
+        choice, reason = answer
+        if choice is None:
+            log.info("not using %s for now (%s); plug it in again to be asked", name,
+                     reason or "dismissed")
+            return None
+        return choice == "allow"
+
+
+def stop_process(proc):
+    """End a notify-send that is still waiting (SIGINT closes its notification) and reap it."""
+    if proc.returncode is None:
+        proc.send_signal(signal.SIGINT)
+        try:
+            proc.communicate(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+
+
+def run_prompt(title, body, actions, cancel, keep_alive=None):
+    """Show a notification with buttons; actions is {name: label}.
+
+    Returns (name of the chosen action, "") or (None, why there is none), where an empty
+    reason means dismissed, or None if cancel was set while waiting. keep_alive() is called
+    every PING_INTERVAL. The caller has to clean and escape the body."""
+    argv = [NOTIFY_SEND, "--app-name=hypr-sidedisplay", "--urgency=critical"]
+    for name, label in actions.items():
+        argv += ["-A", f"{name}={label}"]
+    argv += ["--", title, body]
+    try:
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+    except (OSError, ValueError) as e:
+        return None, f"cannot run notify-send: {e}"
+    deadline = time.monotonic() + APPROVAL_TIMEOUT
+    next_ping = 0.0
+    try:
+        while not cancel.is_set():
+            now = time.monotonic()
+            if now >= deadline:
+                return None, "no answer to the prompt"
+            if keep_alive and now >= next_ping:
+                keep_alive()
+                next_ping = now + PING_INTERVAL
+            try:
+                out, _ = proc.communicate(timeout=0.1)
+            except subprocess.TimeoutExpired:
+                continue
+            if cancel.is_set():
+                break
+            if proc.returncode != 0:
+                return None, f"notify-send failed with status {proc.returncode}"
+            for name in actions:
+                if out in (name.encode(), name.encode() + b"\n"):
+                    return name, ""
+            return None, ""
+        return None
+    finally:
+        stop_process(proc)
+
+
+def prompt_user(ip, model, view_only, cancel, keep_alive):
+    """Ask on the desktop whether a viewer may connect.
+
+    Returns (allowed, reason for refusing), or None if cancel was set while waiting.
+    Anything but an explicit "allow" refuses. keep_alive() is called every PING_INTERVAL."""
+    name = clean_text(model) or "unknown device"
+    wants = "view this screen" + ("" if view_only else " and send keyboard and touch input")
+    body = f"{html.escape(name)} at {html.escape(clean_text(ip, 64))} wants to {wants}."
+    answer = run_prompt("Allow this viewer?", body, {"allow": "Allow", "deny": "Deny"}, cancel,
+                        keep_alive)
+    if answer is None:
+        return None
+    choice, reason = answer
+    if choice == "allow":
+        return True, ""
+    return False, reason or "denied or dismissed"
 
 
 # --------------------------------------------------------------------------
@@ -372,10 +872,26 @@ def free_monitor_index():
 
 
 class Session:
-    def __init__(self, transport, args):
-        self.transport, self.args = transport, args
+    def __init__(self, transport, args, gate):
+        self.transport, self.args, self.gate = transport, args, gate
+        # Only a transport that says so is trusted (USB: plugged in by hand).
+        self.trusted = getattr(transport, "trusted", False) is True
+        self.ip = getattr(transport, "ip", transport.peer)
+        self.guarded = not self.trusted and args.approval != "off"  # has to be approved
+        self.state_lock = threading.Lock()  # approval, resource creation and teardown
+        self.approved = False   # resources may exist and input is applied
+        self.input_from = 0     # input that arrived before this stream position is stale
+        self.identity = None    # (instance, model) the approval is bound to
+        self.wanted = None      # latest stream parameters
+        self.early_state = {}   # header type -> latest rotation / pause-play before approval
+        self.identified = False
+        self.counted = False    # holds one of the gate's unapproved slots
+        self.ident_timer = None
+        self.approval_thread = None
+        self.threads = []
         self.send_lock = threading.Lock()
         self.stop = threading.Event()
+        self.ping_wake = threading.Event()  # VISIBILITY is due, or the session closes
         self.flow = threading.Condition()
         self.closed = False
         self.sent_times = collections.deque()  # send time of every unacknowledged frame
@@ -385,16 +901,30 @@ class Session:
         self.need_full = threading.Event()
         self.need_full.set()
         self.monitor = None
-        self.capturer = None
         self.touch = None
         self.keyboard = None
         self.touch_mode = None
-        n = free_monitor_index()
-        self.monitor_name = f"SIDEDISPLAY-{n}"
-        self.touch_name = f"sidedisplay-touch-{n}"
-        self.keyboard_name = f"sidedisplay-keyboard-{n}"
+        self.monitor_name = self.touch_name = self.keyboard_name = None
+        self.output = None      # name of the output that still has to be removed
+        self.monitor_lock = threading.Lock()
+        # Only the stream thread creates, replaces and closes the capturer (and close()).
+        # Others change stream_params under this lock and interrupt the grab in progress.
+        self.capture_lock = threading.Lock()
+        self.capturer = None
         self.stream_params = None
+        self.delta_grab = False  # the grab in progress may wait for damage forever
+        self.generation = 0      # changes when frames of earlier grabs become stale
+        # Acknowledgement state, guarded by flow.
+        self.ack_lost = False
+        self.last_ack = 0.0
+        self.next_probe = 0.0
+        self.ack_timeouts = 0
+        self.pong_seen = False
         self.instance = ""
+        self.thread = None      # runs run(), set by whoever starts it
+        self.reader_idle = threading.Event()  # nothing is inside transport.recv_exact()
+        self.reader_idle.set()
+        self.done = threading.Event()         # teardown is complete
 
     # ---- sending ----
     def send(self, header, payload=b""):
@@ -412,46 +942,87 @@ class Session:
         self.send(h)
 
     def send_disconnect(self, reason=0):
+        """Best effort: skipped rather than waiting for a peer that does not read."""
         h = header(T_DISCONNECT)
         struct.pack_into("<I", h, 8, reason)
+        if not self.send_lock.acquire(timeout=DISCONNECT_TIMEOUT):
+            return  # a send is stuck; the shutdown that follows ends it
         try:
-            self.send(h)
+            getattr(self.transport, "send_last", self.transport.send)(h)
         except OSError:
             pass
+        finally:
+            self.send_lock.release()
 
-    def send_frame(self, data, ow, oh, x, y, w, h, compression, quality, subsampling):
+    def send_frame(self, data, ow, oh, x, y, w, h, compression, quality, subsampling,
+                   generation, full):
+        """Send and record a frame of that generation; False if it must not be sent any more."""
         hd = header(T_FRAMEBUFFER, len(data))
         struct.pack_into("<iii", hd, 8, ow, oh, ow * 4)              # width, height, pitch
         struct.pack_into("<iiii", hd, 24, x, y, x + w, y + h)        # update rectangle
         struct.pack_into("<iii", hd, 40, compression, subsampling, quality)
         struct.pack_into("<i", hd, 64, 0)                            # last fragment
-        self.send(hd, data)
+        # Checked only once it is this frame's turn: waiting for a ping may take long enough
+        # for a pause and play. Lock order: send_lock, then flow; nothing waits the other way.
+        with self.send_lock:
+            with self.flow:
+                # Nothing while paused or from before a change, and only full frames while
+                # acks are missing.
+                if (not self.playing.is_set() or generation != self.generation
+                        or (self.ack_lost and not full)):
+                    return False
+                now = time.monotonic()
+                if self.ack_lost:
+                    self.sent_times.clear()
+                    self.next_probe = now + PROBE_INTERVAL
+                self.sent_times.append(now)
+            self.transport.send(hd, data)  # without flow: the receive thread needs it
+        return True
 
     # ---- main loop ----
     def run(self):
         log.info("viewer connected from %s", self.transport.peer)
+        self.reader_idle.clear()
         try:
+            if not self.trusted:
+                # A total deadline: unlike a socket timeout, trickled bytes do not extend it
+                # and sending is not affected.
+                timer = threading.Timer(IDENT_TIMEOUT, self.on_ident_timeout)
+                timer.daemon = True
+                timer.start()
+                self.ident_timer = timer  # only a started timer can be joined
             while not self.stop.is_set():
+                start = getattr(self.transport, "received", 0)
                 hdr = self.transport.recv_exact(HEADER_SIZE)
                 htype, length = struct.unpack_from("<iI", hdr, 0)
-                if length > 64 * 1024 * 1024:
-                    raise ConnectionError(f"implausible payload length {length}")
+                limit = MAX_PAYLOAD if self.approved or self.trusted else MAX_PAYLOAD_UNAPPROVED
+                if length > limit:
+                    raise ConnectionError(f"payload of {length} bytes is over the limit")
                 payload = self.transport.recv_exact(length) if length else b""
-                self.handle(htype, hdr, payload)
+                self.handle(htype, hdr, payload, start)
         except (ConnectionError, OSError) as e:
             if not self.stop.is_set():
                 log.info("viewer %s disconnected (%s)", self.transport.peer, e)
+        except (struct.error, ValueError, RuntimeError) as e:
+            log.error("session with %s failed: %s", self.transport.peer, e)
         finally:
+            self.reader_idle.set()
             self.close()
 
-    def handle(self, htype, hdr, payload):
+    def on_ident_timeout(self):
+        if not self.identified and not self.stop.is_set():
+            log.info("%s sent no identification in time", self.transport.peer)
+            self.stop.set()
+            self.shutdown_socket()
+
+    def handle(self, htype, hdr, payload, start=0):
+        """start: stream position of this message, see input_from."""
+        if htype in INPUT_TYPES and (not self.approved or start < self.input_from):
+            return
         if htype == T_IDENTIFICATION:
             self.on_identification(hdr, payload)
         elif htype == T_FRAMEBUFFER_ACK:
-            with self.flow:
-                if self.sent_times:
-                    self.rtts.append(time.monotonic() - self.sent_times.popleft())
-                self.flow.notify_all()
+            self.on_ack()
         elif htype == T_INPUT_TOUCH:
             self.on_touch(hdr)
         elif htype == T_INPUT_PEN:
@@ -461,34 +1032,58 @@ class Session:
             log.debug("key code %d unicode %d flags %#x", code, uchar, flags)
             if self.keyboard:
                 self.keyboard.key(code, flags, uchar)
-        elif htype == T_EVT_DISPLAY_SETTINGS:
-            state = struct.unpack_from("<i", hdr, 8)[0]
-            log.info("viewer stream state: %s", {1: "pause", 2: "play"}.get(state, state))
-            if state == STREAM_PAUSE:
-                self.playing.clear()
-            elif state == STREAM_PLAY:
-                self.need_full.set()
-                self.playing.set()
-        elif htype == T_ROTATION:
-            rotation = struct.unpack_from("<i", hdr, 8)[0]
-            log.info("viewer rotation: %d", rotation)
-            if self.monitor and 1 <= rotation <= 4:
-                self.monitor.set_transform(rotation - 1)
-                self.need_full.set()
+        elif htype in (T_ROTATION, T_EVT_DISPLAY_SETTINGS):
+            self.on_viewer_state(htype, struct.unpack_from("<i", hdr, 8)[0])
         elif htype == T_DISCONNECT:
             reason = struct.unpack_from("<i", hdr, 8)[0]
             log.info("viewer requested disconnect (reason %d)", reason)
-            if reason in (DISCONNECT_H264_INIT_FAILED, DISCONNECT_H264_FAILED) and self.instance:
+            if (reason in (DISCONNECT_H264_INIT_FAILED, DISCONNECT_H264_FAILED)
+                    and self.approved and self.instance):
                 log.warning("viewer could not decode H.264; using MJPEG for it from now on")
                 _h264_failed.add(self.instance)
             self.stop.set()
             raise ConnectionError("viewer disconnect")
         elif htype == T_PING:
-            pass  # echo reply to our keep-alive
+            if struct.unpack_from("<I", hdr, 12)[0] == PING_ECHO_REPLY:
+                self.pong_seen = True
         elif htype == T_INPUT_MOUSE:
             log.debug("mouse packet ignored: %s", hdr[8:28].hex())
         else:
             log.debug("unhandled header type %d", htype)
+
+    def on_viewer_state(self, htype, value):
+        """Rotation and pause/play describe the viewer and are not input: before approval
+        the latest valid value is kept, to be applied once the monitor exists."""
+        valid = range(1, 5) if htype == T_ROTATION else (STREAM_PAUSE, STREAM_PLAY)
+        if value not in valid:
+            log.debug("invalid value %d for header type %d", value, htype)
+            return
+        with self.state_lock:  # not between an approval and its use of early_state
+            if self.approved:
+                self.apply_viewer_state(htype, value)
+            else:
+                self.early_state[htype] = value
+
+    def apply_viewer_state(self, htype, value):
+        if htype == T_ROTATION:
+            log.info("viewer rotation: %d", value)
+            if self.monitor and value - 1 != self.monitor.transform:
+                with self.capture_lock:  # no new capturer while the monitor changes
+                    self.generation += 1
+                    if self.capturer:
+                        self.capturer.interrupt()  # its frame size is fixed when it starts
+                    self.monitor.set_transform(value - 1)
+        else:
+            log.info("viewer stream state: %s", "pause" if value == STREAM_PAUSE else "play")
+            if value == STREAM_PAUSE:
+                self.playing.clear()
+            else:
+                self.request_full_frame(stale=True)
+                with self.flow:
+                    self.sent_times.clear()  # the viewer may have dropped these frames
+                    self.next_probe = 0.0
+                    self.playing.set()
+                    self.flow.notify_all()
 
     def on_identification(self, hdr, payload):
         (ver_major, ver_minor, client_type, os_type, _comp, subsampling, quality,
@@ -503,16 +1098,29 @@ class Session:
             # identification; wait for the latter.
             log.debug("identification without payload ignored")
             return
+        if self.guarded:
+            if len(payload) < IDENT_PAYLOAD_SIZE:
+                log.debug("short identification ignored")
+                return
+            if self.identity is None:
+                self.identity = (instance, model)
+            elif self.identity != (instance, model):
+                self.reject("device identity changed on an open connection")
+                return
         self.instance = instance
         log.info("identification: protocol %d.%d, client type %d, os %d, device '%s' %s, "
                  "%dx%d (%d modes), quality %d, subsampling %d, fps %d, preferred compression %d",
-                 ver_major, ver_minor, client_type, os_type, model, instance, width, height,
-                 count, quality, subsampling, fps, preferred_comp)
-        if client_type != 0:
+                 ver_major, ver_minor, client_type, os_type, clean_text(model),
+                 clean_text(instance), width, height, count, quality, subsampling, fps,
+                 preferred_comp)
+        if client_type != 0:  # does not stop the identification deadline
             log.warning("client type %d (audio?) is not supported", client_type)
             return
         if not (0 < width <= 8192 and 0 < height <= 8192):
             raise ConnectionError(f"invalid resolution {width}x{height}")
+        self.identified = True
+        if self.ident_timer:
+            self.ident_timer.cancel()
 
         a = self.args
         quality = a.quality or (quality if 1 <= quality <= 100 else 70)
@@ -525,95 +1133,339 @@ class Session:
             codec = "h264" if wants_h264 and instance not in _h264_failed else "mjpeg"
         params = (width, height, quality, subsampling, fps, codec)
 
-        if self.monitor is None:
+        with self.state_lock:
+            if self.closed:
+                return  # nothing may be created after teardown
+            self.wanted = params
+            if self.approved:
+                self.configure(params)
+            elif self.approval_thread is None and not self.stop.is_set():
+                if not self.guarded or (a.approval == "remember" and self.gate.is_trusted(
+                        instance, with_input=not a.view_only)):
+                    self.activate()
+                else:
+                    self.request_approval(model)
+
+    # ---- approval ----
+    def request_approval(self, model):
+        refusal = self.gate.begin_prompt(self.ip)
+        if refusal:
+            self.reject(refusal)
+            return
+        log.info("waiting for approval of %s", self.transport.peer)
+        try:
+            thread = threading.Thread(target=self.await_approval, args=(model,), daemon=True)
+            thread.start()
+        except (RuntimeError, OSError, MemoryError) as e:
+            self.gate.cancel_prompt(self.ip)
+            self.reject(f"cannot show a prompt: {e}")
+            return
+        self.approval_thread = thread
+
+    def await_approval(self, model):
+        answer = None
+        try:
+            answer = prompt_user(self.ip, model, self.args.view_only, self.stop, self.keep_alive)
+        except Exception as e:  # noqa: BLE001
+            answer = False, f"prompt failed: {e}"
+        finally:
+            self.gate.end_prompt(self.ip, None if answer is None else answer[0])
+        if answer is None:
+            return  # the connection ended first
+        allowed, reason = answer
+        if not allowed:
+            self.reject(reason)
+            return
+        try:
+            with self.state_lock:
+                if self.closed or self.stop.is_set():
+                    return
+                log.info("%s approved", self.transport.peer)
+                if self.args.approval == "remember":
+                    self.gate.remember(self.instance, with_input=not self.args.view_only)
+                self.activate(prompted=True)
+        except Exception as e:  # noqa: BLE001
+            if not self.stop.is_set():
+                log.error("cannot start session with %s: %s", self.transport.peer, e)
+            self.stop.set()
+            self.shutdown_socket()
+
+    def activate(self, prompted=False):
+        """Create everything an approved viewer gets. The caller holds state_lock."""
+        self.release_slot()
+        self.configure(self.wanted)
+        if prompted and hasattr(self.transport, "arrived"):
+            # Drop whatever was sent while the prompt was open, even if it is still queued.
+            self.input_from = self.transport.arrived()
+        self.approved = True
+
+    def reject(self, reason):
+        log.warning("rejected %s: %s", self.transport.peer, reason)
+        self.stop.set()
+        if not self.approved:  # afterwards the stream may hold the send lock indefinitely
+            self.send_disconnect()
+        self.shutdown_socket()
+
+    def keep_alive(self):
+        try:
+            self.send_ping()
+        except OSError:
+            pass  # the receive loop notices
+
+    def release_slot(self):
+        with self.flow:
+            counted, self.counted = self.counted, False
+        if counted:
+            self.gate.release(self.ip)
+
+    def create_desktop(self, width, height, fps):
+        """The virtual monitor and its input devices; all of them or none."""
+        a = self.args
+        n = free_monitor_index()
+        self.monitor_name = f"SIDEDISPLAY-{n}"
+        self.touch_name = f"sidedisplay-touch-{n}"
+        self.keyboard_name = f"sidedisplay-keyboard-{n}"
+        self.output = self.monitor_name
+        try:
             self.monitor = VirtualMonitor(self.monitor_name, width, height, fps,
                                           a.position, a.scale)
-            self.touch = TouchScreen(self.touch_name)
-            self.keyboard = Keyboard(self.keyboard_name)
-            time.sleep(0.3)  # let Hyprland pick up the new input device
-            self.monitor.bind_device(self.touch_name)
-        elif params != self.stream_params:
-            self.monitor.width, self.monitor.height, self.monitor.fps = width, height, fps
-            self.monitor.apply()
+        except BaseException:
+            self.output = None  # it cleans up after itself
+            raise
+        try:
+            if not a.view_only:
+                self.touch = TouchScreen(self.touch_name)
+                self.keyboard = Keyboard(self.keyboard_name)
+                time.sleep(INPUT_SETTLE)  # let Hyprland pick up the new input device
+                self.monitor.bind_device(self.touch_name)
+            # Before the stream starts, so that an early pause holds back the first frame.
+            for htype, value in self.early_state.items():
+                self.apply_viewer_state(htype, value)
+            self.early_state.clear()
+        except BaseException:
+            self.remove_devices()
+            self.remove_monitor()
+            self.monitor = None
+            raise
 
+    def configure(self, params):
+        """Create or update monitor, input devices and stream parameters."""
+        width, height, quality, subsampling, fps, codec = params
+        if self.monitor is None:
+            self.create_desktop(width, height, fps)
         if params != self.stream_params:
-            self.stream_params = params
-            if self.capturer:
-                self.capturer.close()
-            self.capturer = Capturer(self.monitor_name, quality, subsampling,
-                                     "h264" if codec == "h264" else "jpeg")
-            self.need_full.set()
+            with self.capture_lock:  # no new capturer while the monitor changes
+                if self.capturer:
+                    self.capturer.interrupt()  # before the change can make it fail
+                if self.stream_params:
+                    self.monitor.width, self.monitor.height = width, height
+                    self.monitor.fps = fps
+                    self.monitor.apply()
+                self.stream_params = params
+                self.generation += 1
             with self.flow:
                 self.sent_times.clear()
+                self.next_probe = 0.0
                 self.flow.notify_all()
-            if not getattr(self, "_threads_started", False):
-                self._threads_started = True
-                threading.Thread(target=self.stream_loop, daemon=True).start()
-                threading.Thread(target=self.ping_loop, daemon=True).start()
-        self.send_visibility(True)
+        if self.threads:
+            self.ping_wake.set()  # the receive thread must not wait for a send
+        else:
+            self.send_visibility(True)  # before the first frame
+            for target in (self.stream_loop, self.ping_loop, self.watch_loop):
+                thread = threading.Thread(target=target, daemon=True)
+                thread.start()
+                self.threads.append(thread)
         log.info("streaming %s %dx%d @%dfps, %s quality %d", self.monitor_name, width, height,
                  fps, "H.264" if codec == "h264" else "MJPEG", quality)
 
     # ---- streaming ----
+    def on_ack(self):
+        with self.flow:
+            now = self.last_ack = time.monotonic()
+            if self.sent_times:
+                self.rtts.append(now - self.sent_times.popleft())
+            if self.ack_lost:
+                self.ack_lost = False
+                log.info("viewer acknowledges frames again")
+            self.flow.notify_all()
+
+    def check_acks(self):
+        """Notice a viewer that stopped acknowledging, and have it probed with full frames."""
+        with self.flow:
+            now = time.monotonic()
+            if not self.playing.is_set():
+                return
+            if not self.ack_lost:
+                if (not self.sent_times
+                        or now - max(self.sent_times[0], self.last_ack) < ACK_TIMEOUT):
+                    return
+                self.ack_lost = True
+                self.ack_timeouts += 1
+                self.next_probe = now
+                self.sent_times.clear()
+                self.flow.notify_all()
+                log.warning("viewer stopped acknowledging frames, probing with full frames")
+            elif now < self.next_probe:
+                return
+        self.request_full_frame()  # the stream thread may be waiting for damage
+
+    def wait_for_turn(self):
+        """Flow control: the viewer acknowledges every rendered frame. Keep up to --window
+        frames in flight so capture overlaps network and decoding.
+
+        Returns True if the next frame is a probe of a viewer that stopped acknowledging."""
+        window = max(1, self.args.window)
+        while True:
+            self.reap_capturer()  # not under flow: it takes capture_lock
+            with self.flow:
+                if self.stop.is_set() or not self.playing.is_set():
+                    return False
+                delay = WATCH_INTERVAL
+                if self.ack_lost:
+                    due = self.next_probe - time.monotonic()
+                    if due <= 0:
+                        return True
+                    delay = min(delay, due)
+                elif len(self.sent_times) < window:
+                    return False
+                self.flow.wait(delay)
+
+    def request_full_frame(self, stale=False):
+        """Have the next frame be a whole one, without waiting for damage.
+
+        stale: what is being grabbed now shows an outdated state and must not be sent. Not
+        for probes: they are requested repeatedly until one has been sent."""
+        with self.capture_lock:
+            if stale:
+                self.generation += 1
+            self.need_full.set()
+            if self.delta_grab and self.capturer:
+                self.capturer.interrupt()
+
+    def discard_capturer(self):
+        with self.capture_lock:
+            capturer, self.capturer = self.capturer, None
+        if capturer:
+            capturer.close()
+
+    def reap_capturer(self):
+        """Close a capturer that another thread has killed. For the stream thread, which calls
+        this while it waits: the helper would stay a zombie until the next frame is due."""
+        capturer = self.capturer
+        if capturer and capturer.interrupted:
+            self.discard_capturer()
+
     def stream_loop(self):
-        n_frames = n_bytes = n_timeouts = 0
+        n_frames = n_bytes = 0
         t_stat = time.monotonic()
+        params = codec = None
+        produced = False             # the current capturer has delivered a frame
+        deaths = collections.deque()
+        layout = None                # (params, transform) that shape_retries counts for
+        shape_retries = 0
         try:
             while not self.stop.is_set():
-                self.playing.wait()
-                # Flow control: the viewer acknowledges every rendered frame. Keep up to
-                # --window frames in flight so capture overlaps network and decoding.
-                with self.flow:
-                    if not self.flow.wait_for(
-                            lambda: len(self.sent_times) < self.args.window or self.stop.is_set(),
-                            timeout=1.0):
-                        n_timeouts += 1
-                        log.debug("no frame ack within 1s, resetting flow control")
-                        self.sent_times.clear()
+                while not self.stop.is_set() and not self.playing.wait(WATCH_INTERVAL):
+                    self.reap_capturer()
+                probe = self.wait_for_turn()
                 if self.stop.is_set():
                     break
-                cap = self.capturer
-                _, _, quality, subsampling, fps, _ = self.stream_params
-                h264 = cap.codec == "h264"
-                full = self.need_full.is_set() or (self.args.full_frames and not h264)
-                self.need_full.clear()
+                if not self.playing.is_set():
+                    continue
+                with self.capture_lock:
+                    stale = self.capturer is not None and (params != self.stream_params
+                                                           or self.capturer.interrupted)
+                if stale:
+                    self.discard_capturer()
                 t0 = time.monotonic()
+                cap = None
                 try:
+                    with self.capture_lock:
+                        if self.closed:
+                            break
+                        if params != self.stream_params:
+                            params = self.stream_params
+                            codec = "h264" if params[5] == "h264" else "jpeg"
+                        width, height, quality, subsampling, fps, _ = params
+                        cap = self.capturer
+                        if cap is None:
+                            self.need_full.set()
+                            produced = False
+                            cap = self.capturer = Capturer(self.monitor_name, quality,
+                                                           subsampling, codec)
+                        h264 = cap.codec == "h264"
+                        full = (probe or self.need_full.is_set()
+                                or (self.args.full_frames and not h264))
+                        self.need_full.clear()
+                        self.delta_grab = not full
+                        generation = self.generation
+                        transform = self.monitor.transform
                     jpeg, ow, oh, x, y, w, h = cap.grab(full)
-                except (EOFError, ValueError, OSError):
-                    if cap is not self.capturer or self.stop.is_set():
-                        continue  # capturer replaced or session closing
-                    if h264:
-                        log.warning("H.264 encoder unavailable, falling back to MJPEG")
-                        self.capturer = Capturer(self.monitor_name, quality, subsampling, "jpeg")
-                        cap.close()
-                        self.need_full.set()
-                        continue
-                    raise
-                if cap is not self.capturer:
+                except (EOFError, ValueError, OSError) as e:
                     self.need_full.set()
+                    interrupted = cap is not None and cap.interrupted
+                    self.discard_capturer()
+                    if interrupted or self.stop.is_set() or params != self.stream_params:
+                        continue  # on purpose, or bound to happen
+                    if codec == "h264" and not produced:
+                        log.warning("H.264 encoder unavailable, falling back to MJPEG")
+                        codec = "jpeg"
+                        continue
+                    now = time.monotonic()
+                    deaths.append(now)
+                    while deaths[0] < now - RESTART_WINDOW:
+                        deaths.popleft()
+                    if len(deaths) > MAX_RESTARTS:
+                        raise RuntimeError(f"capture helper died {len(deaths)} times within "
+                                           f"{RESTART_WINDOW:.0f} s: {e}") from e
+                    log.warning("capture helper died (%s), restarting it", e)
+                    continue
+                finally:
+                    self.delta_grab = False
+                if params != self.stream_params:
                     continue
                 if not jpeg:
                     time.sleep(0.05)
                     self.need_full.set()
                     continue
-                with self.flow:
-                    self.sent_times.append(time.monotonic())
-                self.send_frame(jpeg, ow, oh, x, y, w, h,
-                                COMPRESSION_H264 if h264 else COMPRESSION_MJPEG,
-                                quality, subsampling)
+                produced = True
+                # Hyprland may apply a rotation late, and the capturer keeps the size it
+                # started with.
+                if generation == self.generation:
+                    if layout != (params, transform):
+                        layout, shape_retries = (params, transform), 0
+                    if transform % 2:
+                        width, height = height, width
+                    if (width == height or ow == oh
+                            or (ow > oh) == (width > height)):
+                        shape_retries = 0
+                    elif shape_retries < MAX_SHAPE_RETRIES:
+                        shape_retries += 1
+                        self.stop.wait(SHAPE_RETRY_DELAY)
+                        self.discard_capturer()
+                        continue
+                    elif shape_retries == MAX_SHAPE_RETRIES:
+                        shape_retries += 1  # warn only once
+                        log.warning("frames keep the wrong orientation (%dx%d), sending them",
+                                    ow, oh)
+                if not self.send_frame(jpeg, ow, oh, x, y, w, h,
+                                       COMPRESSION_H264 if h264 else COMPRESSION_MJPEG,
+                                       quality, subsampling, generation, full):
+                    self.need_full.set()  # a skipped delta frame would be missing
+                    continue
                 n_frames += 1
                 n_bytes += len(jpeg)
                 now = time.monotonic()
                 if now - t_stat >= 5:
                     with self.flow:
                         rtts, self.rtts = self.rtts, []
+                        n_timeouts, self.ack_timeouts = self.ack_timeouts, 0
                     rtt = sum(rtts) / len(rtts) * 1000 if rtts else 0
                     log.info("stream: %.1f fps, %.0f KB/frame, %.1f Mbit/s, ack rtt %.0f ms, "
                              "%d ack timeouts", n_frames / (now - t_stat),
                              n_bytes / max(n_frames, 1) / 1024,
                              n_bytes * 8 / (now - t_stat) / 1e6, rtt, n_timeouts)
-                    n_frames = n_bytes = n_timeouts = 0
+                    n_frames = n_bytes = 0
                     t_stat = now
                 delay = 1.0 / fps - (time.monotonic() - t0)
                 if delay > 0:
@@ -624,11 +1476,42 @@ class Session:
                 self.shutdown_socket()
 
     def ping_loop(self):
-        while not self.stop.wait(2.0):
-            try:
-                self.send_ping()
-            except OSError:
+        """Pings, and the VISIBILITY that follows a change of settings."""
+        next_ping = time.monotonic() + PING_INTERVAL
+        while not self.stop.is_set():
+            self.ping_wake.wait(max(0.0, next_ping - time.monotonic()))
+            if self.stop.is_set():
                 break
+            try:
+                if self.ping_wake.is_set():
+                    self.ping_wake.clear()
+                    self.send_visibility(True)
+                if time.monotonic() >= next_ping:
+                    self.send_ping()
+                    next_ping = time.monotonic() + PING_INTERVAL
+            except OSError as e:
+                # E.g. a USB write timeout: nothing else may notice that the link is dead.
+                if not self.stop.is_set():
+                    log.warning("cannot send to %s (%s), closing", self.transport.peer, e)
+                    self.shutdown_socket()
+                break
+
+    def watch_loop(self):
+        """Timeouts that must fire while other threads are blocked. Never sends."""
+        silent_for = getattr(self.transport, "silent_for", None)  # TCP only
+        while not self.stop.wait(WATCH_INTERVAL):
+            if silent_for and self.pong_seen:
+                try:
+                    silence = silent_for()
+                except (OSError, ValueError):
+                    break  # the connection is closing
+                if silence >= SILENCE_TIMEOUT:
+                    log.warning("%s sent nothing for %.0f s, closing", self.transport.peer,
+                                silence)
+                    self.stop.set()
+                    self.shutdown_socket()
+                    break
+            self.check_acks()
 
     # ---- input ----
     def on_touch(self, hdr):
@@ -647,14 +1530,20 @@ class Session:
         # Multi-touch mode: 3 = down, 1 = move, 5 = up/cancel.
         # Single-touch (mouse-like) mode: 2 = down, 0 = move, 4 = up.
         log.debug("touch action %d id %d at %d,%d of %dx%d (+%d)", ttype, pid, x, y, vw, vh, extra)
-        if ttype in (5, 4):
+        if ttype == 4:
             self.touch.update({})
             return
         contacts = {pid: norm(x, y)}
+        # This pointer is lifted on 5, and each extra one marked 5; the rest stay down.
+        lifted = {pid} if ttype == 5 else set()
         for i in range(max(0, min(extra, 6))):
-            ex, ey, _et, eid = struct.unpack_from("<iihh", hdr, 36 + i * 12)
+            ex, ey, etype, eid = struct.unpack_from("<iihh", hdr, 36 + i * 12)
+            if eid == pid:
+                continue  # the main fields describe this pointer
             contacts[eid] = norm(ex, ey)
-        self.touch.update(contacts)
+            if etype == 5:
+                lifted.add(eid)
+        self.touch.update({p: at for p, at in contacts.items() if p not in lifted})
 
     def on_pen(self, hdr):
         if not self.touch:
@@ -663,7 +1552,7 @@ class Session:
         vw, vh = struct.unpack_from("<ii", hdr, 8)
         in_contact = hdr[36]
         log.debug("pen %.0f,%.0f of %dx%d contact %d", px, py, vw, vh, in_contact)
-        if vw <= 0 or vh <= 0:
+        if vw <= 0 or vh <= 0 or not (math.isfinite(px) and math.isfinite(py)):
             return
         if in_contact:
             self.touch.update({0: (max(0, min(ABS_MAX, int(px * ABS_MAX / vw))),
@@ -675,26 +1564,80 @@ class Session:
     def shutdown_socket(self):
         self.transport.shutdown()
 
+    def remove_devices(self):
+        touch, keyboard = self.touch, self.keyboard
+        self.touch = self.keyboard = None
+        for obj in (touch, keyboard):
+            if obj:
+                try:
+                    obj.close()
+                except Exception as e:  # noqa: BLE001
+                    log.debug("cleanup: %s", e)
+
+    def remove_monitor(self):
+        """Safe to call more than once; returns after the output is gone."""
+        with self.monitor_lock:
+            name, self.output = self.output, None
+            if name:
+                remove_output(name)
+
     def close(self):
         with self.flow:
             if self.closed:
                 return
             self.closed = True
         self.stop.set()
+        self.ping_wake.set()
         self.playing.set()
         with self.flow:
             self.flow.notify_all()
-        for obj in (self.capturer, self.touch, self.keyboard):
-            if obj:
-                try:
-                    obj.close()
-                except Exception as e:  # noqa: BLE001
-                    log.debug("cleanup: %s", e)
-        if self.monitor:
-            self.monitor.remove()
-        with self.send_lock:
-            self.transport.close()
-        log.info("session %s closed", self.monitor_name)
+        self.shutdown_socket()  # ends blocked sends and reads
+        with self.capture_lock:  # from here on the stream thread starts no capturer
+            if self.capturer:
+                self.capturer.interrupt()
+        if self.ident_timer:
+            self.ident_timer.cancel()
+            self.ident_timer.join(1.0)
+        if self.approval_thread and self.approval_thread is not threading.current_thread():
+            self.approval_thread.join(5.0)  # it ends and reaps notify-send
+        reader_gone = self.reader_idle.wait(CLOSE_TIMEOUT)
+        self.playing.set()  # the reader may have handled a pause in the meantime
+        # An approval in progress finishes first. If it hangs, tear down regardless.
+        locked = self.state_lock.acquire(timeout=CLOSE_TIMEOUT)
+        try:
+            deadline = time.monotonic() + 2.0
+            for thread in self.threads:
+                if thread is not threading.current_thread():
+                    thread.join(max(0.0, deadline - time.monotonic()))
+            self.discard_capturer()  # normally done by the stream thread already
+            self.remove_devices()
+            self.remove_monitor()
+        finally:
+            if locked:
+                self.state_lock.release()
+        # Not while the descriptor is in use.
+        if reader_gone and self.send_lock.acquire(timeout=CLOSE_TIMEOUT):
+            try:
+                self.transport.close()
+            finally:
+                self.send_lock.release()
+        else:
+            log.warning("%s is still in use, not closing it", self.transport.peer)
+        self.release_slot()
+        log.info("session %s closed", self.monitor_name or self.transport.peer)
+        self.done.set()
+
+
+def open_session(transport, args, gate):
+    """A Session for a new connection, or None if too many are waiting for approval."""
+    session = Session(transport, args, gate)
+    if not session.trusted:
+        if not gate.admit(session.ip):
+            log.debug("too many unapproved connections, closing %s", transport.peer)
+            transport.close()
+            return None
+        session.counted = True
+    return session
 
 
 # --------------------------------------------------------------------------
@@ -716,24 +1659,42 @@ def discovery_reply(hostname, port):
 def discovery_loop(hostname, port, stop):
     reply = discovery_reply(hostname, port)
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-    s.bind(("", PORT))  # viewers always probe the default port
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        s.bind(("", PORT))  # viewers always probe the default port
+    except OSError as e:
+        log.error("discovery disabled: cannot bind UDP port %d: %s", PORT, e)
+        s.close()
+        return
     s.settimeout(1.0)
-    seen = {}
+    seen = {}    # IP -> last request, oldest first
+    logged = {}  # error text -> when it was last logged
     while not stop.is_set():
         try:
             data, addr = s.recvfrom(1024)
+            if not data.startswith(DISCOVERY_REQUEST):
+                continue
+            s.sendto(reply, addr)
         except socket.timeout:
             continue
-        if data.startswith(DISCOVERY_REQUEST):
-            s.sendto(reply, addr)
-            if time.monotonic() - seen.get(addr[0], 0) > 30:
-                log.info("discovery request from %s", addr[0])
-            seen[addr[0]] = time.monotonic()
+        except OSError as e:
+            last = logged.get(str(e))
+            if last is None or time.monotonic() - last >= DISCOVERY_LOG_INTERVAL:
+                logged[str(e)] = time.monotonic()
+                log.warning("discovery: %s", e)
+            stop.wait(DISCOVERY_RETRY)
+            continue
+        last = seen.pop(addr[0], None)
+        if last is None or time.monotonic() - last > 30:
+            log.info("discovery request from %s", addr[0])
+        seen[addr[0]] = time.monotonic()
+        while len(seen) > MAX_DISCOVERY_SEEN:
+            del seen[next(iter(seen))]
+    s.close()
 
 
-def main():
+def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--name", default=socket.gethostname(), help="name shown in the viewer")
     p.add_argument("--bind", default="0.0.0.0", help="TCP listen address")
@@ -750,25 +1711,48 @@ def main():
     p.add_argument("--codec", choices=["auto", "mjpeg", "h264"], default="auto",
                    help="auto follows the viewer's compression setting (default)")
     p.add_argument("--no-usb", action="store_true", help="do not accept viewers over USB")
+    p.add_argument("--usb-devices", choices=["ask", "all"], default="ask",
+                   help="confirm on the desktop before a new Android device is switched into "
+                        "accessory mode (default), or switch all of them")
     p.add_argument("--full-frames", action="store_true",
                    help="always send whole frames instead of damaged rectangles")
     p.add_argument("--no-discovery", action="store_true", help="do not answer UDP discovery")
+    p.add_argument("--approval", choices=["ask", "remember", "off"], default="ask",
+                   help="confirm network viewers on the desktop every time (default), once per "
+                        "device, or never")
+    p.add_argument("--view-only", action="store_true",
+                   help="ignore touch, pen and keyboard input from viewers")
     p.add_argument("-v", "--verbose", action="store_true")
-    args = p.parse_args()
+    return p.parse_args(argv)
 
-    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
-                        format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
 
+def check_environment(args):
     if not os.path.exists(SDCAP):
         sys.exit(f"{SDCAP} not found - run 'make' first")
     if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
         sys.exit("HYPRLAND_INSTANCE_SIGNATURE is not set - run this inside a Hyprland session")
-    if not os.access("/dev/uinput", os.W_OK):
+    if not args.view_only and not os.access("/dev/uinput", os.W_OK):
         sys.exit("/dev/uinput is not writable (add yourself to the 'input' group or a udev rule)")
+
+
+def main():
+    args = parse_args()
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
+                        format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
+    check_environment(args)
+    if args.approval == "off":
+        log.warning("--approval off: anyone who can reach port %d gets this screen%s", args.port,
+                    "" if args.view_only else " and can type on this computer")
+    elif not shutil.which(NOTIFY_SEND):
+        log.warning("notify-send not found: network viewers that need approval are rejected")
+    if not args.no_usb and args.usb_devices == "ask" and not shutil.which(NOTIFY_SEND):
+        log.warning("notify-send not found: USB devices that are not allowed yet are ignored")
+    gate = Gatekeeper()
 
     stop = threading.Event()
     if not args.no_discovery:
-        threading.Thread(target=discovery_loop, args=(args.name, args.port, stop), daemon=True).start()
+        threading.Thread(target=discovery_loop, args=(args.name, args.port, stop),
+                         daemon=True).start()
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -780,27 +1764,40 @@ def main():
     sessions_lock = threading.Lock()
 
     def start_session(transport):
-        sess = Session(transport, args)
+        sess = open_session(transport, args, gate)
+        if sess is None:
+            return
         with sessions_lock:
-            sessions[:] = [s for s in sessions if not s.closed]
-            sessions.append(sess)
-        threading.Thread(target=sess.run, daemon=True).start()
+            if not stop.is_set():  # otherwise shutdown would not see this session
+                sessions[:] = [s for s in sessions if not s.done.is_set()]
+                sessions.append(sess)
+                sess.thread = threading.Thread(target=sess.run, daemon=True)
+                try:
+                    sess.thread.start()
+                    return
+                except (RuntimeError, OSError, MemoryError) as e:
+                    log.error("cannot serve %s: %s", transport.peer, e)
+        sess.close()
 
+    watcher = None
     if not args.no_usb:
         try:
             import usb_aoa
-            usb_aoa.UsbWatcher(start_session, stop).start()
+            usb = usb_aoa.UsbWatcher(start_session, stop,
+                                     gate if args.usb_devices == "ask" else None)
+            usb.start()
+            watcher = usb
         except OSError as e:
             log.warning("USB support disabled: %s", e)
 
     def terminate(*_):
-        stop.set()
-        raise KeyboardInterrupt
+        stop.set()  # no exception: repeated signals must not abort the cleanup
 
     signal.signal(signal.SIGTERM, terminate)
+    signal.signal(signal.SIGINT, terminate)
     try:
-        while True:
-            r, _, _ = select.select([srv], [], [], 1.0)
+        while not stop.is_set():
+            r, _, _ = select.select([srv], [], [], 0.5)
             if not r:
                 continue
             conn, addr = srv.accept()
@@ -809,14 +1806,46 @@ def main():
         pass
     finally:
         stop.set()
-        for s in sessions:
-            if not s.stop.is_set():
-                s.send_disconnect()
-                s.shutdown_socket()
-        time.sleep(0.3)
-        for s in sessions:
-            s.close()
+        with sessions_lock:
+            remaining = list(sessions)
+        end_sessions(remaining)
+        if watcher:
+            watcher.join(USB_STOP_TIMEOUT)  # it takes its notify-send with it
         srv.close()
+
+
+def for_all(action, sessions, timeout):
+    """Run action(session) for all of them at once, waiting at most timeout seconds in total."""
+    threads = []
+    for s in sessions:
+        thread = threading.Thread(target=action, args=(s,), daemon=True)
+        try:
+            thread.start()
+        except (RuntimeError, OSError, MemoryError):
+            action(s)
+        else:
+            threads.append(thread)
+    deadline = time.monotonic() + timeout
+    for thread in threads:
+        thread.join(max(0.0, deadline - time.monotonic()))
+
+
+def end_sessions(sessions):
+    """Shut every connection down, then wait; virtual monitors are removed in any case."""
+    def clean_up(s):
+        if not (s.thread and s.thread.is_alive()):
+            s.close()  # nothing to do if its own thread got there
+        s.remove_monitor()
+
+    for_all(Session.send_disconnect, [s for s in sessions if not s.stop.is_set()], FAREWELL_WAIT)
+    for s in sessions:
+        s.stop.set()
+        s.shutdown_socket()
+    deadline = time.monotonic() + SHUTDOWN_TIMEOUT
+    for s in sessions:
+        if s.thread and s.thread.is_alive():
+            s.thread.join(max(0.0, deadline - time.monotonic()))
+    for_all(clean_up, sessions, REMOVAL_WAIT)
 
 
 if __name__ == "__main__":

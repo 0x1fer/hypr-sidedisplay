@@ -21,9 +21,12 @@ Android viewer  ── UDP 28252 discovery ──▶  sidedisplay.py
 * When the viewer connects, a headless Hyprland output with the device's resolution is
   created; it is removed again when the viewer disconnects.
 * **Compression:** H.264 (NVENC, falling back to libx264) when the app is set to H.264 or
-  "best", otherwise MJPEG with only the changed rectangles. Nothing is sent while the screen
-  is static. If the device cannot decode H.264 the server switches it to MJPEG.
-* **USB:** plug the device in and confirm the "open with spacedesk" prompt on it.
+  "best", otherwise MJPEG with only the changed rectangles. While the screen is static no
+  frames are sent, only keep-alive pings; if the device stops acknowledging frames, full
+  frames are sent to probe it. If the device cannot decode H.264 the server switches it to
+  MJPEG.
+* **USB:** plug the device in, allow it in the notification on the computer (the first time)
+  and confirm the "open with spacedesk" prompt on the device.
 * Multi-touch is mapped to the virtual output, the device's keyboard works (Unicode text
   goes through `wtype`), and rotating the device rotates the output.
 
@@ -33,13 +36,15 @@ The wire format is described in [PROTOCOL.md](PROTOCOL.md).
 
 * Hyprland 0.56 or newer (Lua configuration, `hyprctl eval`)
 * `wayland`, `libjpeg-turbo`, `ffmpeg` (libavcodec, libswscale), `libusb`, `python3`
+* `libnotify` (`notify-send`) and a notification daemon that supports action buttons, for
+  the approval prompts
 * optional: `wtype` for Unicode text input, an NVIDIA GPU for NVENC
-* write access to `/dev/uinput`
+* write access to `/dev/uinput` (the udev rule below gives it to the logged-in user)
 
 On Arch Linux:
 
 ```bash
-sudo pacman -S --needed base-devel wayland libjpeg-turbo ffmpeg libusb python wtype
+sudo pacman -S --needed base-devel wayland libjpeg-turbo ffmpeg libusb libnotify python wtype
 ```
 
 ## Install
@@ -50,13 +55,19 @@ cd hypr-sidedisplay
 make
 ```
 
-For USB connections, install the udev rule (it gives the logged-in user access to Android
-devices and to the accessory they turn into):
+Install the udev rule. It gives the logged-in user access to `/dev/uinput` (touch and
+keyboard input), to Android devices and to the accessory they turn into:
 
 ```bash
 sudo install -m644 udev/70-hypr-sidedisplay.rules /etc/udev/rules.d/
-sudo udevadm control --reload && sudo udevadm trigger --subsystem-match=usb --action=change
+sudo modprobe uinput
+sudo udevadm control --reload
+sudo udevadm trigger --subsystem-match=usb --action=change
+sudo udevadm trigger --subsystem-match=misc --sysname-match=uinput --action=change
 ```
+
+If `/dev/uinput` is still not writable, reboot once. Note that write access to it lets any
+program of the logged-in user create input devices.
 
 If a firewall is active, allow UDP and TCP port 28252 (for example `sudo ufw allow 28252`).
 
@@ -67,7 +78,8 @@ If a firewall is active, allow UDP and TCP port 28252 (for example `sudo ufw all
 ```
 
 Open the spacedesk app on the device: the computer shows up in its server list. If it does
-not, add the computer's IP address with "+". For USB, just plug the device in.
+not, add the computer's IP address with "+". For USB, plug the device in and choose "Use as
+display" in the notification.
 
 Options:
 
@@ -82,7 +94,11 @@ Options:
                         (try 4-5 on high-latency Wi-Fi)
 --full-frames           always send whole frames (MJPEG)
 --no-usb                do not accept devices over USB
+--usb-devices ask       ask | all: confirm new USB devices, or switch every Android device
+                        (see Security)
 --no-discovery          do not answer discovery broadcasts
+--approval ask          ask | remember | off: confirm network devices (see Security)
+--view-only             show the screen only; ignore touch, pen and keyboard
 --port 28252            TCP port (the app expects 28252; useful for testing)
 -v                      verbose log, with fps / size / latency statistics every 5 s
 ```
@@ -104,6 +120,86 @@ with `-v`:
 ```bash
 systemctl --user stop 'app-Hyprland-sidedisplay.py@*'
 ```
+
+### Or as a systemd user service
+
+[contrib/hypr-sidedisplay.service](contrib/hypr-sidedisplay.service) starts the server with
+`graphical-session.target` and restarts it if it fails. Use it **instead of** the autostart
+line above, not in addition: two copies would compete for the port and the USB devices.
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp contrib/hypr-sidedisplay.service ~/.config/systemd/user/
+# edit ExecStart in the copy: replace /path/to/hypr-sidedisplay with your clone
+systemctl --user daemon-reload
+systemctl --user enable --now hypr-sidedisplay.service
+journalctl --user -u hypr-sidedisplay -f
+```
+
+It needs a session that reaches `graphical-session.target` and passes
+`HYPRLAND_INSTANCE_SIGNATURE` and `WAYLAND_DISPLAY` to systemd, as a uwsm session does.
+
+## Security
+
+A connected viewer sees the screen and can type on your computer, so a device connecting over
+the network has to be allowed in a desktop notification first (needs `notify-send` from
+`libnotify` and a running notification daemon). Without an explicit "Allow" within 30 s the
+connection is refused, and that address is not asked about again for 60 s. The same pause
+applies to an address that twice within 60 s disconnects while its notification is open.
+
+The `--approval` options apply to network devices:
+
+* `--approval ask` (default) asks for every connection.
+* `--approval remember` asks once per device and stores its ID in
+  `$XDG_STATE_HOME/hypr-sidedisplay/trusted.json` (default `~/.local/state`). A device allowed
+  with `--view-only` is asked again before it may send input. The ID is sent **unencrypted**
+  and can be copied and faked by anyone who can observe your network. Delete the file to
+  forget all devices. The file and its directory are ignored unless they belong to you and
+  are not symbolic links.
+* `--approval off` lets anyone who can reach the port connect. Use it only on networks you
+  fully trust.
+
+Approval does not encrypt anything: screen contents and input, including passwords you type on
+the device, cross the network in clear text. `--view-only` rules out input from viewers.
+
+### USB devices
+
+Switching a phone into accessory mode interrupts its file transfer or ADB connection, and
+the device then gets the screen and may send input (unless `--view-only`). So a newly
+plugged in Android device is asked about first, and the server sends it no USB request
+before you answer.
+
+* "Use as display" and "Never for this device" are stored in `usb.json`, next to
+  `trusted.json`, under the vendor ID, product ID and serial number. Delete the file to
+  forget them. A phone may change its product ID with its USB mode and is then asked about
+  again.
+* Dismissing the notification, or not answering within 30 s, means "not now": you are asked
+  again after unplugging and plugging the device in.
+* A device without a serial number is never stored; the answer holds until it is unplugged.
+* A device that already is in accessory mode is used without asking.
+* These IDs identify, they do not authenticate: hardware built for it can imitate them.
+* `--usb-devices all` switches every Android-looking device without asking and ignores the
+  stored answers.
+
+### No notification appears?
+
+* Check that a notification daemon is running and that "do not disturb" is off:
+  `notify-send -A ok=OK test` should show a notification.
+* Approval cannot be given through a notification service that shows no buttons: the
+  connection is refused.
+* Look at the log (run by hand with `-v`, or see the `journalctl` commands above).
+* Then reconnect the app, or unplug the device and plug it in again. A network address that
+  was refused is ignored for 60 s.
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests
+```
+
+The tests need only Python. hyprctl, notify-send, uinput, the capture helper, libusb and
+sysfs are replaced by fakes, and network tests use the loopback interface, so they say nothing
+about behaviour with a real compositor or device.
 
 ## Limitations
 

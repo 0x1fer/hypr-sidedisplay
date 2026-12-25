@@ -1,5 +1,10 @@
-# hypr-sidedisplay: let the logged-in user switch Android devices into accessory
-# mode and talk to the resulting spacedesk viewer accessory (see usb_aoa.py).
+# hypr-sidedisplay: let the logged-in user create the virtual touchscreen and keyboard,
+# switch Android devices into accessory mode and talk to the resulting spacedesk viewer
+# accessory (see sidedisplay.py and usb_aoa.py).
+
+# Virtual input devices. This stays above the filters below, which would skip it.
+KERNEL=="uinput", SUBSYSTEM=="misc", OPTIONS+="static_node=uinput", TAG+="uaccess"
+
 ACTION!="add|change", GOTO="sidedisplay_end"
 SUBSYSTEM!="usb", GOTO="sidedisplay_end"
 ENV{DEVTYPE}!="usb_device", GOTO="sidedisplay_end"
