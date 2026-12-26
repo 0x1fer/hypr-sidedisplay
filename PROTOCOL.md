@@ -45,8 +45,8 @@ The viewer accepts a payload from the server only on FRAMEBUFFER (and AUDIO).
 
 1. The viewer connects and sends IDENTIFICATION with a 334-byte payload.
 2. The server sends VISIBILITY(1); the viewer starts showing the display.
-3. The server sends FRAMEBUFFER messages; the viewer answers every rendered frame with
-   FRAMEBUFFER_ACK.
+3. The server sends FRAMEBUFFER messages; the viewer answers every rendered frame (which may
+   consist of several messages, see below) with FRAMEBUFFER_ACK.
 4. The server sends PING (offset 12 = 1, echo request) periodically; the viewer replies with
    PING (offset 12 = 2). The viewer gives up after about 20 s without VISIBILITY,
    FRAMEBUFFER or PING.
@@ -89,12 +89,27 @@ Payload: bytes 0–77 instance GUID, 78–333 device model, both ASCII stored as
 | 40 | compression: 3 MJPEG, 4 H.264 |
 | 44 | subsampling (as in IDENTIFICATION) |
 | 48 | quality 1–100 (must be valid for MJPEG and H.264) |
-| 64 | fragment flag: 0 = last or only part |
+| 64 | fragment flag: 0 = whole frame, 1 = one of the four parts of a split frame |
 
-**MJPEG:** the payload is one baseline JPEG that the viewer draws at (left, top) into a
+**Split frames (MJPEG):** a frame is either one FRAMEBUFFER message with flag 0, or exactly
+**4** consecutive messages, all four with flag 1. Each part has its own update rectangle and its
+own complete JPEG. The viewer decodes the parts in parallel, draws once and sends **one**
+FRAMEBUFFER_ACK for the whole frame. hypr-sidedisplay splits large rectangles into horizontal
+stripes and sends no other message between the parts.
+
+Observed viewer behaviour: it counts the messages with flag 1, starting at 0 and for as long
+as the connection lasts. A message with flag 0 makes it decode everything pending, draw and
+acknowledge, without changing the count. A message with flag 1 does the same only if the count
+modulo 4 is 3, and then increments the count in either case. So every fourth flagged message
+completes a frame, and flag 0 does not reset the count. Any other number of flagged parts per
+frame shifts it: the viewer then draws half frames and sends extra ACKs, which upsets flow
+control and lets frames queue up on the device.
+
+**MJPEG:** the payload of each message is one baseline JPEG that the viewer draws at (left, top) into a
 persistent texture, so partial rectangles work. The viewer uses RGB565 bitmaps and keeps the
 default 4-byte row alignment when uploading them: rectangles with an odd width come out
-sheared. hypr-sidedisplay snaps rectangles to the 16×16 JPEG block grid.
+sheared. hypr-sidedisplay snaps rectangles to the 16×16 JPEG block grid and rounds the display
+size down to even numbers.
 
 **Flow control:** the viewer queues frames in order without dropping any and acknowledges
 each one after rendering, so several frames may be in flight. Waiting for every ACK before
@@ -117,11 +132,33 @@ capturing the next frame caps the frame rate at 1 / (capture + round trip + deco
   single-touch mode 2 down, 0 move, 4 up. Coordinates are already rotated into the
   orientation of the server's framebuffer.
 * PEN: 8 view width, 12 view height, 16 f32 x, 20 f32 y, 32 f32 pressure,
-  36 u8 in contact, 39 u8 hover.
+  36 u8 in contact, 39 u8 hover. x and y arrive rounded to whole numbers; pressure is 0 to 1
+  and may slightly exceed 1. The touch-down and every move have in contact = 1 and a pressure,
+  the lift has in contact = 0 and hover = 0. A hovering pen sends hover = 1, in contact = 0 and
+  pressure 0, also just before it touches down. Entering, moving and leaving hover look the
+  same, so the pen moving away is not announced. A cancelled contact may arrive with in
+  contact = 1 and no lift after it. Buttons, eraser and tilt are not sent.
 * MOUSE: 20 flags (8 or 16).
 * ROTATION: offset 8 = 1 normal, 2 90°, 3 180°, 4 270°.
 * EVT_DISPLAY_SETTINGS: offset 8 = 1 pause, 2 play.
 * FRAMEBUFFER_ACK: no fields.
+
+### Audio
+
+The viewer's audio button opens a **second TCP connection** to the same port while the display
+connection is up. It sends IDENTIFICATION with client type 3 and a payload that may be shorter
+than 334 bytes; bytes 0–77 are the same GUID as on the display connection. From then on the
+server sends only AUDIO messages on it, no PING or VISIBILITY:
+
+| off | value |
+|---:|---|
+| 0 | 14 |
+| 4 | payload length |
+
+The rest of the 128-byte header is zero. The payload is raw PCM: signed 16-bit little-endian,
+48000 Hz, stereo, interleaved. hypr-sidedisplay sends 10 ms (1920 bytes) per message and
+leaves out messages that would be all zeros; the gap lets the viewer play out what it has
+queued. Tapping the button again sends DISCONNECT. The spacedesk viewer has no audio over USB.
 
 ## 5. H.264
 
@@ -134,6 +171,9 @@ capturing the next frame caps the frame rate at 1 / (capture + round trip + deco
   or delay: no B-frames, no frame threading, no sliced threads.
 * After the viewer's surface is recreated (for example when the app returns from the
   background) its decoder restarts; the server should send an IDR frame on stream PLAY.
+* The bitrate may change within a stream; this needs no message. hypr-sidedisplay lowers it
+  over a congested network link, which adds an IDR frame at each change, and sends further
+  frames of a picture that stopped changing to sharpen it.
 * If decoding fails the viewer disconnects with reason 1 (decoder init) or 2 (decoding).
 
 ## 6. USB (Android Open Accessory)
@@ -150,3 +190,63 @@ capturing the next frame caps the frame rate at 1 / (capture + round trip + deco
   sends header and payload as separate bulk transfers.
 * Over USB the viewer understands FRAMEBUFFER, AUDIO, PING, DISPLAY_SETTINGS, VISIBILITY and
   DISCONNECT from the server.
+
+## 7. hypr-sidedisplay extension
+
+Not part of the spacedesk protocol: additions for hypr-sidedisplay's own Android client. The
+spacedesk viewer announces none of them and is served as described above. Older servers ignore
+all of it.
+
+### Capabilities
+
+A client that knows the extension writes into the 128-byte header of its IDENTIFICATION that
+carries the payload:
+
+| off | type | value |
+|---:|---|---|
+| 120 | 4 bytes | ASCII `HSD1` |
+| 124 | u32 | capability bits |
+
+Bit 0 (1): its PEN messages carry the extra fields below. Bit 1 (2): it can play AUDIO
+messages on the display connection. Without the magic the bits count as 0, and other bits are
+ignored. The server takes them from the first IDENTIFICATION with a payload that it accepts;
+they hold for the whole connection.
+
+### PEN extra fields
+
+Read only if bit 0 was announced; the fields documented above stay as they are.
+
+| off | type | value |
+|---:|---|---|
+| 40 | f32 | tilt x in degrees from the vertical, -90..90; positive: leans to the right of the picture |
+| 44 | f32 | tilt y, the same; positive: leans towards the bottom of the picture |
+| 48 | u32 | flags: 1 eraser end, 2 first side button held, 4 second side button held, 8 pen left the range |
+
+The tilt is already rotated like the coordinates; a value that is not finite counts as 0, one
+outside the range as its nearest end. With flag 8 the client sends in contact = 0 and
+hover = 0, and the pen leaves the range at once. The eraser end is a tool of its own: the pen
+leaves the range before the eraser enters it, and the other way round.
+
+### AUDIO on the display connection
+
+Only if bit 1 was announced. Viewer → server, header only:
+
+| off | type | value |
+|---:|---|---|
+| 0 | i32 | 14 |
+| 4 | u32 | 0 |
+| 8 | i32 | 1 start, 0 stop |
+
+The server then sends the AUDIO messages of section 4 (same PCM format, offset 8 = 0) on the
+same connection, over USB as well as TCP, until stop or the end of the session. They come
+between other messages, never inside one or between the parts of a split frame. Old sound is
+dropped if the connection cannot keep up. A few packets may still arrive after a stop.
+
+If sound is not allowed or not possible, the server answers with one AUDIO header with payload
+length 0 and offset 8 = 1 (refused): for a start before the connection is approved, with
+`--audio off`, and also later if the capture fails. The viewer may send start again. Starts
+that arrive faster than the server handles them may get one answer together.
+
+A second connection for audio (client type 3) keeps working for spacedesk. One display session
+never has both: a start on the display connection ends its audio connection, and while the
+sound is on the display connection a new audio connection is closed.
