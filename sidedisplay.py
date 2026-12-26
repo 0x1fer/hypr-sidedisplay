@@ -120,6 +120,8 @@ HYPR_REMOVE_TIMEOUT = 2.0
 EVENT_RETRY = 1.0         # between connections to Hyprland's event socket
 EVENT_BIND_TIMEOUT = 1.0  # for hyprctl there; the teardown waits for it
 EVENT_LINE_MAX = 1024     # longer event lines are cut
+RELOAD_CHECKS = (0.2, 0.6, 1.2, 2.5)  # after a reload: when to look at the monitor
+LAYOUT_POLL = 2.0         # and otherwise, to know where it was before the next one
 USB_STOP_TIMEOUT = 4.0   # for the USB watcher to close its prompt
 
 # H.264 frame size limits over the network (see RateControl). Times are in seconds.
@@ -636,6 +638,7 @@ class VirtualMonitor:
     def __init__(self, name, width, height, fps, position, scale, transform=0):
         self.name, self.width, self.height = name, width, height
         self.fps, self.position, self.scale = fps, position, scale
+        self.configured_scale = scale  # scale becomes the user's after a reload
         self.transform = transform
         self.rate_offset = 0  # 0 or 1 Hz above fps, see set_transform()
         try:
@@ -650,12 +653,21 @@ class VirtualMonitor:
             self.remove()
             raise
 
-    def apply(self):
+    def apply(self, timeout=None):
+        """Give Hyprland the monitor's rule."""
         hypr("eval",
              "hl.monitor({ output = %s, mode = %s, position = %s, scale = %s, transform = %d })"
              % (lua_str(self.name),
                 lua_str(f"{self.width}x{self.height}@{self.fps + self.rate_offset}"),
-                lua_str(self.position), self.scale, self.transform))
+                lua_str(self.position), self.scale, self.transform),
+             timeout=timeout)
+
+    def mode_lost(self, listed):
+        """Whether an entry of hyprctl monitors -j shows a mode other than ours. The rate may
+        be the 1 Hz higher one of set_transform(), and is reported with rounding errors."""
+        size = listed.get("width", self.width), listed.get("height", self.height)
+        above = listed.get("refreshRate", self.fps) - self.fps
+        return size != (self.width, self.height) or not -0.5 < above < 1.5
 
     def set_transform(self, transform):
         if transform != self.transform:
@@ -684,10 +696,16 @@ def event_socket_path():
 
 class ReloadWatcher:
     """Binds the input devices again when Hyprland has reloaded its configuration, which
-    forgets what hyprctl eval has set. The monitor is left as it is."""
+    forgets what hyprctl eval has set, and has the monitor checked: a few times shortly
+    after a reload, as its mode may change late, and every LAYOUT_POLL otherwise.
 
-    def __init__(self, monitor, device_names, session_stop):
+    check_monitor(reloaded) is called for that, on this watcher's thread."""
+
+    def __init__(self, monitor, device_names, session_stop, check_monitor=None):
         self.monitor, self.device_names = monitor, device_names
+        self.check_monitor = check_monitor
+        self.checks = []      # when to look at the monitor after a reload
+        self.next_poll = 0.0  # and when once those are done
         self.partial = b""  # the start of a line still being received
         self.warned = False
         self.stop = threading.Event()
@@ -720,13 +738,15 @@ class ReloadWatcher:
     def warn(self, problem):
         if not (self.warned or self.stopped()):
             self.warned = True
-            log.warning("no events from Hyprland (%s): after a config reload, touch and pen "
-                        "may act on the wrong screen", problem)
+            log.warning("no events from Hyprland (%s): a config reload may reset the monitor "
+                        "and let touch and pen act on the wrong screen", problem)
 
     def listen(self, sock):
-        self.bind()  # a reload may have happened while nobody listened
+        self.poll()      # first: what to go back to
+        self.reloaded()  # a reload may have happened while nobody listened
         self.partial = b""
         while not self.stopped():
+            self.look()
             try:
                 data = sock.recv(4096)
             except TimeoutError:
@@ -736,7 +756,30 @@ class ReloadWatcher:
             *lines, rest = (self.partial + data).split(b"\n")
             self.partial = rest[:EVENT_LINE_MAX]
             if any(line.startswith(b"configreloaded>>") for line in lines):
-                self.bind()
+                self.reloaded()
+
+    def reloaded(self):
+        now = time.monotonic()
+        self.checks = [now + delay for delay in RELOAD_CHECKS]  # first: binding may take long
+        self.bind()
+
+    def look(self):
+        """Have the monitor checked if that is due. Never waits."""
+        now = time.monotonic()
+        if not self.checks:
+            if now >= self.next_poll:
+                self.poll()
+        elif now >= self.checks[0]:
+            self.checks = [due for due in self.checks if due > now]
+            self.check(True)
+
+    def poll(self):
+        self.next_poll = time.monotonic() + LAYOUT_POLL
+        self.check(False)
+
+    def check(self, reloaded):
+        if self.check_monitor and not self.stopped():
+            self.check_monitor(reloaded)
 
     def bind(self):
         for name in self.device_names:
@@ -749,7 +792,7 @@ class ReloadWatcher:
                             " ".join(str(e).split()))
 
     def close(self):
-        """No binding starts or runs after this returns."""
+        """No binding or check starts or runs after this returns."""
         self.stop.set()
         if self.thread.ident is not None:  # not started for a session that has ended
             self.thread.join()
@@ -1948,7 +1991,8 @@ class Session:
         self.forgets = []       # from "forget-tailscale" meanwhile: which nodes it meant
         self.forget_mark = None  # see Gatekeeper.forget_mark()
         self.applied_scale = None  # of the monitor, as Hyprland took a configured one
-        self.offer = None       # the viewer's latest stream wishes, see stream_settings()
+        self.applied_position = None  # (x, y) Hyprland made of the configured position
+        self.offer= None       # the viewer's latest stream wishes, see stream_settings()
         self.wanted = None      # latest stream parameters
         self.early_state = {}   # header type -> latest rotation / pause-play before approval
         self.identified = False
@@ -1976,7 +2020,10 @@ class Session:
         self.touch = None
         self.pen = None         # only with --pen tablet
         self.keyboard = None
-        self.watcher = None     # binds touch and pen again after a reload
+        self.watcher = None     # repairs what a reload of Hyprland resets
+        # Held while the monitor gets a new rule, and while check_monitor() looks at it.
+        self.rule_lock = threading.Lock()
+        self.seen_layout = None  # (x, y, scale) of the monitor, seen since our last rule
         self.touch_mode = None
         self.monitor_name = self.touch_name = self.pen_name = self.keyboard_name = None
         self.output = None      # name of the output that still has to be removed
@@ -2202,7 +2249,8 @@ class Session:
         if htype == T_ROTATION:
             log.info("viewer rotation: %d", value)
             if self.monitor and value - 1 != self.monitor.transform:
-                with self.placing() as placed:
+                with self.placing() as placed, self.rule_lock:
+                    self.keep_layout_of_reload()
                     self.refit_position(self.monitor.width, self.monitor.height, value - 1,
                                         placed)
                     with self.capture_lock:  # no new capturer while the monitor changes
@@ -2210,6 +2258,7 @@ class Session:
                         if self.capturer:
                             self.capturer.interrupt()  # its frame size is fixed when it starts
                         self.monitor.set_transform(value - 1)
+                    self.note_rule()
         else:
             log.info("viewer stream state: %s", "pause" if value == STREAM_PAUSE else "play")
             if value == STREAM_PAUSE:
@@ -2584,6 +2633,8 @@ class Session:
             monitors = json.loads(hypr("monitors", "-j", check=False, timeout=LAYOUT_TIMEOUT))
             own = next(m for m in monitors if m["name"] == self.monitor_name)
             x, y = own["x"], own["y"]
+            if self.monitor.mode_lost(own):  # reset by a reload, not moved by the user
+                x, y = self.seen_layout[:2] if self.seen_layout else self.restored
             if (x, y) != self.restored:
                 self.restored, self.moved_by_hand = (x, y), True
                 self.monitor.position = f"{x}x{y}"
@@ -2599,25 +2650,51 @@ class Session:
             if not self.moved_by_hand and (changed or not placed):  # it may no longer fit
                 self.restored, m.position = None, self.args.position
 
-    def note_scale(self):
-        """After a monitor rule with a configured scale: Hyprland may have taken a nearby
-        one, which must not pass for a change by the user (see scale_to_save)."""
-        self.applied_scale = None
-        if "scale" not in getattr(self.args, "given", ()) or not self.remembers_layout():
-            return
+    def reload_pending(self):
+        """Whether the checks after a reload are still running: the mode may yet be reset."""
+        watcher = self.watcher
+        return watcher is not None and bool(watcher.checks)
+
+    def note_rule(self, restoring=False):
+        """After a monitor rule: Hyprland makes coordinates of a position like auto-left and
+        may take a scale near the configured one. Neither may pass for a change by the user
+        (see adopt_seen_layout and scale_to_save).
+
+        A new rule may move the monitor, so the layout seen is dropped. It is replaced by what
+        the rule gave instead if the rule restores the monitor or a reload is pending."""
+        monitor = self.monitor
+        keep = restoring or self.reload_pending()
+        if not keep:
+            self.seen_layout = None
+        symbolic = monitor.position == self.args.position
+        if not symbolic:
+            self.applied_position = None
+        configured = monitor.scale == monitor.configured_scale  # else the user's
+        if not (keep or symbolic or configured and "scale" in getattr(self.args, "given", ())):
+            return  # nothing to learn
+        layout = None
         try:
             for m in json.loads(hypr("monitors", "-j", check=False, timeout=LAYOUT_TIMEOUT)):
-                if m["name"] == self.monitor_name:
-                    self.applied_scale = float(m["scale"])
+                if (m["name"] == self.monitor_name and not monitor.mode_lost(m)
+                        and valid_layout(m["x"], m["y"], m["scale"])):
+                    layout = m["x"], m["y"], m["scale"]
         except Exception as e:  # noqa: BLE001 - never worth losing the session over
-            log.debug("cannot read the scale of the monitor: %s", e)
+            log.debug("cannot read the layout of the monitor: %s", e)
+        if keep:
+            if layout is None:
+                return  # what was known still belongs together
+            self.seen_layout = layout
+        if symbolic:
+            self.applied_position = layout and layout[:2]
+        if configured:
+            self.applied_scale = layout and float(layout[2])
 
     def scale_to_save(self, scale):
         """A configured scale is not remembered, only one the user changed to: otherwise the
         saved one stays, or the default where there is none."""
         if "scale" not in getattr(self.args, "given", ()):
             return scale
-        ours = snap_scale(self.monitor.scale), self.applied_scale
+        ours = snap_scale(self.monitor.configured_scale), self.applied_scale
         # Without the applied one there is no telling whether the user changed anything.
         if self.applied_scale is not None and all(abs(scale - s) > 0.01 for s in ours):
             return scale
@@ -2631,6 +2708,8 @@ class Session:
         try:
             for m in json.loads(hypr("monitors", "-j", check=False, timeout=LAYOUT_TIMEOUT)):
                 if m["name"] == name:
+                    if self.monitor.mode_lost(m):  # reset by a reload: not the user's layout
+                        return self.seen_layout
                     layout = m["x"], m["y"], m["scale"]
                     if not valid_layout(*layout):
                         raise ValueError(f"unusable position or scale {layout}")
@@ -2638,6 +2717,77 @@ class Session:
         except Exception as e:  # noqa: BLE001 - the monitor has to be removed in any case
             log.warning("cannot read the position of %s: %s", name, " ".join(str(e).split()))
         return None
+
+    def check_monitor(self, reloaded):
+        """For the ReloadWatcher. While the monitor has our mode, remember its position and
+        scale; once a reload has taken the mode away, give it our rule again, with these.
+
+        reloaded: Hyprland has just reloaded. What the monitor shows is not remembered yet, as
+        it may still be about to change."""
+        with self.rule_lock:
+            monitor = self.monitor
+            if monitor is None or self.monitor_retired or self.ended():
+                return
+            try:
+                monitors = json.loads(hypr("monitors", "-j", check=False, timeout=LAYOUT_TIMEOUT))
+                own = next((m for m in monitors if m["name"] == monitor.name), None)
+                if own is None:
+                    return
+                if monitor.mode_lost(own):
+                    if reloaded:
+                        self.restore_monitor(monitor)
+                elif not reloaded:
+                    layout = own["x"], own["y"], own["scale"]
+                    if valid_layout(*layout):
+                        self.seen_layout = layout
+            except Exception as e:  # noqa: BLE001 - never worth losing the session over
+                log.log(logging.WARNING if reloaded else logging.DEBUG, "cannot check %s: %s",
+                        monitor.name, " ".join(str(e).split()))
+
+    def restore_monitor(self, monitor):
+        """Give the monitor its rule again after a reload. The caller holds rule_lock."""
+        self.adopt_seen_layout()
+        with self.monitor_lock:  # not for a monitor that is being removed
+            if self.monitor_retired or self.ended():
+                return
+            with self.capture_lock:  # as for any other change of the mode
+                self.generation += 1
+                if self.capturer:
+                    self.capturer.interrupt()
+                monitor.apply(timeout=EVENT_BIND_TIMEOUT)
+        log.info("reload reset %s: restored %dx%d@%d at %s, scale %g", monitor.name,
+                 monitor.width, monitor.height, monitor.fps, monitor.position, monitor.scale)
+        self.note_rule(restoring=True)
+
+    def adopt_seen_layout(self):
+        """Make the position and scale last seen those of the monitor's rule, also for later
+        rules. The caller holds rule_lock."""
+        if not self.seen_layout:  # not seen since our last rule, which therefore still says it
+            return
+        x, y, scale = self.seen_layout
+        monitor = self.monitor
+        # What Hyprland made of our configured position and scale is not a change by the user.
+        monitor.position = (self.args.position if (x, y) == self.applied_position
+                            else f"{x}x{y}")
+        ours = self.applied_scale is not None and abs(scale - self.applied_scale) <= 0.01
+        monitor.scale = monitor.configured_scale if ours else snap_scale(scale)
+
+    def keep_layout_of_reload(self):
+        """Before a new rule, which must not drop the user's layout to a reload. While one is
+        pending, the mode may not have been reset yet; otherwise a reset that check_monitor()
+        has not dealt with shows in the mode. The caller holds rule_lock."""
+        if not self.seen_layout:
+            return
+        try:
+            if not self.reload_pending():
+                monitors = json.loads(hypr("monitors", "-j", check=False,
+                                           timeout=LAYOUT_TIMEOUT))
+                own = next(m for m in monitors if m["name"] == self.monitor_name)
+                if not self.monitor.mode_lost(own):
+                    return
+            self.adopt_seen_layout()
+        except Exception as e:  # noqa: BLE001 - never worth losing the session over
+            log.warning("cannot check %s: %s", self.monitor_name, " ".join(str(e).split()))
 
     def ended(self):
         """Whether nothing may be set up any more: closed, or about to be."""
@@ -2697,7 +2847,8 @@ class Session:
             if missed:
                 raise SessionEnded
             self.check_open()
-            self.note_scale()
+            self.note_rule()
+            names = []  # of the input devices that are bound to the monitor
             if not a.view_only:
                 self.keep("touch",TouchScreen(self.touch_name))
                 self.keep("keyboard", Keyboard(self.keyboard_name))
@@ -2710,9 +2861,10 @@ class Session:
                 if self.pen:
                     self.monitor.bind_device(self.pen_name)
                 names = [self.touch_name] + ([self.pen_name] if self.pen else [])
-                watcher = ReloadWatcher(self.monitor, names, self.stop)
-                watcher.start()
-                self.keep("watcher", watcher)
+            self.check_open()
+            watcher = ReloadWatcher(self.monitor, names, self.stop, self.check_monitor)
+            watcher.start()
+            self.keep("watcher", watcher)
             # Before the stream starts, so that an early pause holds back the first frame.
             self.check_open()
             for htype, value in self.early_state.items():
@@ -2734,8 +2886,9 @@ class Session:
         if self.monitor is None and not self.create_desktop(width, height, fps):
             return
         if params != self.stream_params:
-            with self.placing(bool(self.stream_params)) as placed:
+            with self.placing(bool(self.stream_params)) as placed, self.rule_lock:
                 if self.stream_params:
+                    self.keep_layout_of_reload()  # before the new size is ours
                     self.refit_position(width, height, self.monitor.transform, placed)
                 with self.capture_lock:  # no new capturer while the monitor changes
                     if self.capturer:
@@ -2747,7 +2900,7 @@ class Session:
                     self.stream_params = params
                     self.generation += 1
                 if self.threads:  # a new rule for a new size
-                    self.note_scale()
+                    self.note_rule()
             with self.flow:
                 self.forget_frames()
                 self.next_probe = 0.0

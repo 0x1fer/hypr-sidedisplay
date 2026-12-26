@@ -137,7 +137,9 @@ class FakeUInput:
 class FakeWatcher:
     """Listens to nothing; test_reload.py uses the real ReloadWatcher."""
 
-    def __init__(self, monitor, device_names, session_stop):
+    checks = ()  # no reload is pending
+
+    def __init__(self, monitor, device_names, session_stop, check_monitor=None):
         self.stop = threading.Event()
 
     def start(self):

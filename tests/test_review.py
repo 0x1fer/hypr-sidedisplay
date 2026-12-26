@@ -218,7 +218,8 @@ class HyprTimeouts(Base):
         session.close()
         limits = {" ".join(args[:2]) if args[0] == "output" else args[0]: limit
                   for args, limit in self.hyprctl.calls}
-        self.assertEqual(limits, {"monitors": 5.0, "output create": 5.0, "eval": 5.0,
+        # The last look at the monitors is the one after a rule, with the shorter limit.
+        self.assertEqual(limits, {"monitors": sd.LAYOUT_TIMEOUT, "output create": 5.0, "eval": 5.0,
                                   "output remove": 2.0})
 
     def test_a_timeout_is_a_runtime_error(self):

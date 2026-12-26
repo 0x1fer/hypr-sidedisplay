@@ -317,7 +317,7 @@ class ConfiguredScale(LayoutCase):
 
     def test_nor_if_the_applied_scale_is_unknown(self):
         session = self.session_with(1.5, 1.6)
-        session.applied_scale = None  # hyprctl did not answer in note_scale()
+        session.applied_scale = None  # hyprctl did not answer in note_rule()
         session.close()
         self.assertEqual(self.scale_stored(), 1.0)
 

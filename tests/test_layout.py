@@ -87,7 +87,8 @@ class Saving(LayoutCase):
         self.connect(no_remember_layout=True).close()
         self.connect(instance="").close()
         self.assertFalse(os.path.exists(self.gate.layout_file))
-        self.assertEqual(self.hypr.queries, [])
+        # Only the look at what each rule made of "auto-right"; none at close.
+        self.assertEqual(self.hypr.queries, [sd.LAYOUT_TIMEOUT] * 2)
 
     def test_only_an_approved_session_saves(self):
         session = self.connect()
@@ -280,7 +281,8 @@ class Turning(LayoutCase):
                 session = self.restored()
                 held.clear()
                 self.deliver(session, change)
-                self.assertEqual(held, [True, True])  # the query and the rule
+                # The query and the rule, and a look at where a default position put it.
+                self.assertEqual(held, [True] * (3 if self.applied()[0] == "auto-right" else 2))
                 self.assertFalse(self.gate.placement_lock.locked())
                 session.close()
 
