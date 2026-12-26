@@ -8,6 +8,10 @@ installed on the Android side besides that app.
 > independent, from-scratch Linux server that interoperates with their Android viewer. It
 > contains no code from spacedesk.
 
+The [`android`](android/README.md) folder holds our own small Android client. It is an alternative
+to the spacedesk app that connects straight to an address, also over Tailscale, and adds sound
+over USB, an on-screen keyboard, and the pen's tilt, eraser and buttons. Build it from source.
+
 ## How it works
 
 ```
