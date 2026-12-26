@@ -8,10 +8,12 @@ import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.hardware.usb.UsbManager;
+import android.media.AudioManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 import android.view.Display;
 import android.view.Gravity;
@@ -45,6 +47,9 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
     private static final long BAR_MS = 4000;
     /** A hover that is not followed by anything for this long has left the range. */
     private static final long PEN_LEAVE_MS = 50;
+    /** Sent by Huawei tablets for a double tap on the M-Pencil. */
+    private static final String ACTION_PEN_DOUBLE_TAP =
+            "com.huawei.stylus.action.BUTTON_DOUBLE_PRESSED";
 
     private static DisplayActivity latest; // UI thread only
 
@@ -82,6 +87,17 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
     private boolean unbufferedRequested;
     private boolean usb;
     private BroadcastReceiver unplugged;
+    private PenTap penTap;
+    private Toast penToast;
+    private volatile boolean frameSeen;   // the computer approved the session
+    private volatile boolean hidden;      // the computer hid the display
+
+    private final BroadcastReceiver doubleTap = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            penDoubleTapped();
+        }
+    };
 
     /** Whether a display is up whose connection has not ended. */
     static boolean sessionRunning() {
@@ -120,6 +136,8 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
                 () -> Toast.makeText(this, "Text too long, it was not sent",
                         Toast.LENGTH_LONG).show());
         sound = new SoundSwitch(soundOutput());
+        penTap = new PenTap(getSharedPreferences("settings", MODE_PRIVATE)
+                .getInt("penTap", PenTap.ERASER));
 
         layout = new PictureLayout(this);
         layout.setBackgroundColor(Color.BLACK);
@@ -228,7 +246,7 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
         return new SoundSwitch.Output() {
             @Override
             public void start() {
-                player = new AudioPlayer(() -> ui.post(() -> {
+                player = new AudioPlayer(audioBurst(), () -> ui.post(() -> {
                     if (sound.wanted()) {
                         soundOff("This device cannot play the sound");
                     }
@@ -245,6 +263,17 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
                 }
             }
         };
+    }
+
+    /** Frames the fast audio output takes at a time, 0 if unknown. */
+    private int audioBurst() {
+        String frames = getSystemService(AudioManager.class)
+                .getProperty(AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER);
+        try {
+            return frames == null ? 0 : Integer.parseInt(frames);
+        } catch (NumberFormatException e) {
+            return 0;
+        }
     }
 
     private void soundOff(String message) {
@@ -439,6 +468,35 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
 
     private final Runnable penLeft = () -> input.penLeft();
 
+    private void penDoubleTapped() {
+        boolean active = connection != null && !connectionClosed && frameSeen && !hidden
+                && hasWindowFocus();
+        switch (penTap.tap(SystemClock.uptimeMillis(), active)) {
+            case PenTap.ERASER:
+                showPenTool(input.toggleEraser() ? "Eraser" : "Pen");
+                break;
+            case PenTap.RIGHT_CLICK:
+                if (input.rightClick()) {
+                    keyboard.forget(); // the computer's cursor may move
+                }
+                break;
+            case PenTap.UNDO:
+                keys.undo();
+                keyboard.forget(); // the text changes on the computer
+                break;
+            default:
+                break;
+        }
+    }
+
+    private void showPenTool(String name) {
+        if (penToast != null) {
+            penToast.cancel();
+        }
+        penToast = Toast.makeText(this, name, Toast.LENGTH_SHORT);
+        penToast.show();
+    }
+
     @Override
     public void surfaceCreated(SurfaceHolder holder) {
         boolean first = connection == null;
@@ -546,6 +604,7 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
 
             @Override
             public void onVisibility(boolean visible) {
+                hidden = !visible;
                 stream.showing(visible);
                 if (visible) {
                     statusVisible = false;
@@ -562,6 +621,8 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
             @Override
             public void onFrame(Protocol.Frame frame, byte[] payload, int wireBytes,
                     long receivedNanos) {
+                frameSeen = true;
+                hidden = false;
                 stats.received(wireBytes);
                 stream.showing(true);
                 if (frame.compression != Protocol.COMPRESSION_H264) {
@@ -678,10 +739,18 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
     protected void onResume() {
         super.onResume();
         sound.foreground(true);
+        IntentFilter taps = new IntentFilter(ACTION_PEN_DOUBLE_TAP);
+        if (Build.VERSION.SDK_INT >= 33) {
+            // Any app may send it: see PenTap for the limits.
+            registerReceiver(doubleTap, taps, Context.RECEIVER_EXPORTED);
+        } else {
+            registerReceiver(doubleTap, taps);
+        }
     }
 
     @Override
     protected void onPause() {
+        unregisterReceiver(doubleTap);
         releaseInput();
         sound.foreground(false);
         super.onPause();

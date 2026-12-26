@@ -43,6 +43,23 @@ because switching it on changes the computer's audio output. The computer may re
 A pen's tilt, eraser end and side buttons are sent, as far as the pen and the tablet report
 them.
 
+On Huawei tablets a double tap on the M-Pencil does what "Pen double tap" on the start screen
+says:
+
+- **Eraser** (default): switches between pen and eraser; while the pen touches, the switch
+  happens when it is lifted. Every session starts with the pen.
+- **Right click**: presses and releases the second side button where the pen is, if it is within
+  range of the screen.
+- **Undo**: Ctrl+Z. Nothing while Shift, Alt or Meta is held.
+- **Off**.
+
+It does nothing until the picture has arrived. Any app on the tablet could fake the double tap,
+so a tap within 0.4 seconds of the last one is ignored.
+
+To keep the delay of the sound low, the app asks for the fast audio output, keeps little queued
+and takes more after network stalls. While sound plays, `adb logcat -s sidedisplay` shows a line every
+5 seconds: usage, whether the output is fast, queue, underruns, buffer and estimated delay.
+
 Sound, tilt, eraser and buttons need a server that knows the
 [protocol extension](docs/PROTOCOL.md#7-extension-of-this-client); older ones ignore them.
 

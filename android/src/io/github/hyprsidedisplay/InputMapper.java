@@ -102,6 +102,10 @@ final class InputMapper {
     private float penTiltX;
     private float penTiltY;
     private int penFlags;
+    private float penPressure;
+    /** The eraser chosen by a double tap, and whether the messages carry it already. */
+    private boolean eraserWanted;
+    private boolean eraser;
     private long lastTime;
 
     InputMapper(Sink sink) {
@@ -221,6 +225,38 @@ final class InputMapper {
         }
     }
 
+    /**
+     * Switches all pen messages between pen and eraser. While the pen touches, the switch waits
+     * until it is lifted.
+     *
+     * @return whether the eraser is chosen now
+     */
+    boolean toggleEraser() {
+        eraserWanted = !eraserWanted;
+        if (!penDown) {
+            eraser = eraserWanted;
+        }
+        return eraserWanted;
+    }
+
+    /**
+     * Presses and releases the button that right clicks, at the pen's last position.
+     *
+     * @return false if the pen is not in range
+     */
+    boolean rightClick() {
+        if (!penDown && !penHovering) {
+            return false;
+        }
+        int flags = penFlags;
+        float pressure = penDown ? penPressure : 0;
+        penFlags = flags | PenData.BUTTON_SECONDARY;
+        sendPen(pressure, penDown, !penDown, SendQueue.CRITICAL);
+        penFlags = flags;
+        sendPen(pressure, penDown, !penDown, SendQueue.CRITICAL);
+        return true;
+    }
+
     private void liftAll() {
         sendTouch(-1, Protocol.TOUCH_UP, Protocol.TOUCH_UP, SendQueue.CRITICAL, lastTime);
         for (int i = 0; i < held.length; i++) {
@@ -307,7 +343,7 @@ final class InputMapper {
         for (int i = 0; i < e.ids.length; i++) {
             if (e.pen[i] && penDown && e.ids[i] == penId) {
                 takePen(e, s, i);
-                sendPen(pressure(s.pressure[i]), true, false, KEY_PEN_CONTACT | penFlags);
+                sendPen(pressure(s.pressure[i]), true, false, KEY_PEN_CONTACT | flags());
             }
         }
     }
@@ -318,7 +354,7 @@ final class InputMapper {
                 liftPen();
                 takePen(e, s, i);
                 penHovering = true;
-                sendPen(0, false, true, KEY_PEN_HOVER | penFlags);
+                sendPen(0, false, true, KEY_PEN_HOVER | flags());
             }
         }
     }
@@ -344,6 +380,7 @@ final class InputMapper {
         penY = localY(s.y[i]);
         penTiltX = s.tiltX[i];
         penTiltY = s.tiltY[i];
+        penPressure = pressure(s.pressure[i]);
         penFlags = e.penFlags;
     }
 
@@ -351,6 +388,7 @@ final class InputMapper {
         if (penDown) {
             penDown = false;
             sendPen(0, false, false, SendQueue.CRITICAL);
+            eraser = eraserWanted;
         }
     }
 
@@ -363,7 +401,12 @@ final class InputMapper {
 
     private void sendPen(float pressure, boolean contact, boolean hover, int key) {
         sink.send(Protocol.pen(width, height, penX, penY, pressure, contact, hover,
-                penTiltX, penTiltY, penFlags), key);
+                penTiltX, penTiltY, flags()), key);
+    }
+
+    /** As reported by Android, plus the chosen eraser. */
+    private int flags() {
+        return penFlags | (eraser ? PenData.ERASER : 0);
     }
 
     /** Sends all held fingers, the slot {@code primary} (if not -1) first. */

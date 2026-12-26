@@ -19,6 +19,18 @@ final class KeyState {
     static final int ENTER = 66;
     static final int DEL = 67;
     static final int FORWARD_DEL = 112;
+    static final int Z = 54;
+    static final int ALT_LEFT = 57;
+    static final int ALT_RIGHT = 58;
+    static final int SHIFT_LEFT = 59;
+    static final int SHIFT_RIGHT = 60;
+    static final int CTRL_LEFT = 113;
+    static final int CTRL_RIGHT = 114;
+    static final int META_LEFT = 117;
+    static final int META_RIGHT = 118;
+    /** With one of these held, Ctrl+Z would mean something else, such as redo. */
+    private static final int[] NO_UNDO_WITH =
+            {ALT_LEFT, ALT_RIGHT, SHIFT_LEFT, SHIFT_RIGHT, META_LEFT, META_RIGHT};
 
     static final int BURST = 16;
     static final int INTERVAL_MS = 50;
@@ -109,6 +121,29 @@ final class KeyState {
     /** Press and release in one message. */
     void stroke(int code) {
         send(code, 0, Protocol.KEY_STROKE);
+    }
+
+    /**
+     * Ctrl+Z, in line with the other keys. A Ctrl that is held stays down; while Z itself, Shift,
+     * Alt or Meta is held nothing is sent.
+     */
+    void undo() {
+        if (held.containsKey(Z)) {
+            return;
+        }
+        for (int code : NO_UNDO_WITH) {
+            if (held.containsKey(code)) {
+                return;
+            }
+        }
+        boolean control = held.containsKey(CTRL_LEFT) || held.containsKey(CTRL_RIGHT);
+        if (!control) {
+            down(CTRL_LEFT, 0, 0);
+        }
+        stroke(Z);
+        if (!control) {
+            up(CTRL_LEFT);
+        }
     }
 
     /** False if the text was too long: then none of it is sent. */

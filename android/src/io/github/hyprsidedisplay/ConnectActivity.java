@@ -19,6 +19,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.view.inputmethod.EditorInfo;
+import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.EditText;
@@ -29,6 +30,7 @@ import android.widget.Spinner;
 import android.widget.TextView;
 
 import java.util.List;
+import java.util.function.IntUnaryOperator;
 
 /** Server address, stream settings and the way in over USB. */
 public final class ConnectActivity extends Activity {
@@ -41,6 +43,7 @@ public final class ConnectActivity extends Activity {
     private EditText address;
     private Spinner fps;
     private SeekBar quality;
+    private Spinner penTap;
     private LinearLayout recent;
     private Button usbButton;
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -126,6 +129,7 @@ public final class ConnectActivity extends Activity {
                 fps.setSelection(i);
             }
         }
+        fps.setOnItemSelectedListener(saveChoice("fps", position -> FPS_CHOICES[position]));
         column.addView(fps);
 
         TextView qualityLabel = label("");
@@ -137,6 +141,9 @@ public final class ConnectActivity extends Activity {
             @Override
             public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
                 qualityLabel.setText("Quality: " + value);
+                if (fromUser) {
+                    prefs.edit().putInt("quality", value).apply();
+                }
             }
 
             @Override
@@ -151,6 +158,16 @@ public final class ConnectActivity extends Activity {
         qualityLabel.setText("Quality: " + savedQuality);
         quality.setProgress(savedQuality);
         column.addView(quality);
+
+        column.addView(label("Pen double tap"));
+        penTap = new Spinner(this);
+        ArrayAdapter<String> actions = new ArrayAdapter<>(this,
+                android.R.layout.simple_spinner_item, PenTap.names());
+        actions.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        penTap.setAdapter(actions);
+        penTap.setSelection(PenTap.valid(prefs.getInt("penTap", PenTap.ERASER)));
+        penTap.setOnItemSelectedListener(saveChoice("penTap", PenTap::valid));
+        column.addView(penTap);
 
         column.addView(label("Recent"));
         recent = new LinearLayout(this);
@@ -195,6 +212,20 @@ public final class ConnectActivity extends Activity {
                     insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
         }
         return insets;
+    }
+
+    /** Saves a choice at once: an automatic USB connection reads it without this form. */
+    private AdapterView.OnItemSelectedListener saveChoice(String key, IntUnaryOperator value) {
+        return new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                prefs.edit().putInt(key, value.applyAsInt(position)).apply();
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {
+            }
+        };
     }
 
     private TextView label(String text) {
@@ -246,7 +277,8 @@ public final class ConnectActivity extends Activity {
     /** Stores what the form says and returns the frame rate. */
     private int saveSettings() {
         int rate = FPS_CHOICES[Math.max(0, fps.getSelectedItemPosition())];
-        prefs.edit().putInt("fps", rate).putInt("quality", quality.getProgress()).apply();
+        prefs.edit().putInt("fps", rate).putInt("quality", quality.getProgress())
+                .putInt("penTap", PenTap.valid(penTap.getSelectedItemPosition())).apply();
         return rate;
     }
 

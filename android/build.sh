@@ -14,7 +14,7 @@ if [[ ${1:-} == test ]]; then
         "$src"/{Protocol,SendQueue,Connection,FrameLedger,InputMapper,Address,Stats}.java \
         "$src"/{ReferenceChain,Heartbeat,StreamControl,Recovery}.java \
         "$src"/{Transport,TcpTransport,UsbTransport,UsbLink}.java \
-        "$src"/{KeyState,TextMirror,PenData,AudioBuffer,SoundSwitch}.java \
+        "$src"/{KeyState,TextMirror,PenData,PenTap,AudioBuffer,AudioTuner,SoundSwitch}.java \
         test/io/github/hyprsidedisplay/*.java
     exec java -cp build/test io.github.hyprsidedisplay.Tests
 fi

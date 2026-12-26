@@ -20,6 +20,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.function.IntUnaryOperator;
 
 /** Plain Java tests with their own runner. */
 public final class Tests {
@@ -58,6 +59,12 @@ public final class Tests {
         run("paced keys", Tests::pacedKeys);
         run("soft keyboard buffer", Tests::textMirror);
         run("audio buffer", Tests::audioBuffer);
+        run("audio jitter buffer", Tests::adaptiveAudio);
+        run("audio pauses and stalls", Tests::audioPauses);
+        run("audio track queue", Tests::trackQueue);
+        run("pen double tap", Tests::penTap);
+        run("pen eraser by tap", Tests::tapEraser);
+        run("pen right click and undo", Tests::tapClickUndo);
         run("audio switch", Tests::soundSwitch);
         run("audio messages", Tests::audioMessages);
         run("connection", Tests::connection);
@@ -982,10 +989,10 @@ public final class Tests {
         int chunk = 480 * 4;
         AudioBuffer a = new AudioBuffer(2 * chunk, 6 * chunk);
         byte[] out = new byte[chunk];
-        a.offer(level(480, 1000));
+        a.offer(level(480, 1000), clock);
         a.read(out); // still collecting
         eq(0, at(out, 479));
-        a.offer(level(480, 1000));
+        a.offer(level(480, 1000), clock);
         a.read(out);
         eq(true, at(out, 0) > 0 && at(out, 0) < 20); // faded in
         eq(1000, at(out, 479));
@@ -997,7 +1004,7 @@ public final class Tests {
 
         // Too much: the oldest goes, down to the start level.
         for (int i = 1; i <= 7; i++) {
-            a.offer(level(480, i * 100));
+            a.offer(level(480, i * 100), clock);
         }
         eq(2 * chunk, a.size());
         a.read(out);
@@ -1006,13 +1013,13 @@ public final class Tests {
         eq(700, at(out, 479));
 
         // One message larger than the whole buffer.
-        a.offer(level(480 * 20, 5));
+        a.offer(level(480 * 20, 5), clock);
         eq(6 * chunk, a.size());
 
         // A short sound plays after a while, and its end is faded.
         a = new AudioBuffer(2 * chunk, 6 * chunk);
-        a.offer(level(400, 1000));
-        for (int i = 0; i < 4; i++) {
+        a.offer(level(400, 1000), clock);
+        for (int i = 0; i < 2; i++) {
             a.read(out);
             eq(0, at(out, 479));
         }
@@ -1023,20 +1030,346 @@ public final class Tests {
 
         // Empty and odd sized data; the ring wraps around.
         a = new AudioBuffer(4, 16);
-        a.offer(new byte[0]);
-        a.offer(new byte[3]);
+        a.offer(new byte[0], clock);
+        a.offer(new byte[3], clock);
         eq(0, a.size());
-        a.offer(new byte[7]);
+        a.offer(new byte[7], clock);
         eq(4, a.size());
         byte[] small = new byte[8];
         for (int i = 0; i < 20; i++) {
-            a.offer(level(3, -7));
+            a.offer(level(3, -7), clock);
             a.read(small);
         }
         eq(true, a.size() <= 16);
+    }
 
-        eq(40 * 192, AudioBuffer.forOutput(20 * 192).start());
-        eq(20 * 192, AudioBuffer.forOutput(200 * 192).start());
+    /** The arrival time of audio packets in the tests, in ms. */
+    private static long clock;
+
+    /** 10 ms packets and reads in turn for the given time. */
+    private static void stream(AudioBuffer a, int millis) {
+        byte[] out = new byte[480 * 4];
+        for (int i = 0; i < millis / 10; i++) {
+            clock += 10;
+            a.offer(level(480, 100), clock);
+            a.read(out);
+        }
+    }
+
+    private static void adaptiveAudio() {
+        int ms = AudioBuffer.BYTES_PER_MS;
+        byte[] out = new byte[480 * 4];
+        AudioBuffer a = new AudioBuffer(new AudioTuner.Jitter(20));
+        eq(20 * ms, a.start());
+        a.offer(level(480, 100), clock);
+        stream(a, 3000);
+        eq(20 * ms, a.start());
+        eq(0, a.dries());
+
+        // A stall: the delayed packets come at once, and the target grows by the 35 ms of
+        // silence that were heard.
+        for (int i = 0; i < 4; i++) {
+            a.read(out);
+        }
+        eq(1, a.dries());
+        clock += 50;
+        for (int i = 0; i < 5; i++) {
+            a.offer(level(480, 100), clock);
+        }
+        eq(55 * ms, a.start());
+
+        // The end of a sound is not a late packet.
+        for (int i = 0; i < 100; i++) {
+            a.read(out);
+        }
+        clock += 1000;
+        a.offer(level(480, 100), clock);
+        eq(55 * ms, a.start());
+
+        // Calm: down step by step to the floor, and what is held follows.
+        a.offer(level(480 * 5, 100), clock);
+        stream(a, 9000);
+        eq(55 * ms, a.start());
+        stream(a, 2000);
+        eq(50 * ms, a.start());
+        stream(a, 80000);
+        eq(20 * ms, a.start());
+        eq(true, a.size() <= 20 * ms);
+        eq(true, a.size() >= 5 * ms);
+        eq(2, a.dries()); // nothing but the two pauses above
+
+        // What piles up (clock drift, a burst) goes bit by bit.
+        a.offer(level(480 * 3, 100), clock);
+        int before = a.size();
+        stream(a, 1000);
+        eq(before - 5 * ms, a.size());
+        stream(a, 10000);
+        eq(true, a.size() <= 20 * ms);
+
+        // Far too much goes at once, down to the target.
+        for (int i = 0; i < 8; i++) {
+            a.offer(level(480, 100), clock);
+        }
+        eq(20 * ms, a.size());
+
+        // Shrinking too early makes the next wait longer.
+        AudioTuner.Jitter j = new AudioTuner.Jitter(20);
+        stalled(j, 10, 2);
+        eq(30 * ms, j.target());
+        calm(j, 10);
+        eq(25 * ms, j.target());
+        stalled(j, 10, 2);
+        eq(35 * ms, j.target());
+        calm(j, 19);
+        eq(35 * ms, j.target());
+        calm(j, 1);
+        eq(30 * ms, j.target());
+        for (int i = 0; i < 20; i++) {
+            stalled(j, 40, 11);
+        }
+        eq(AudioTuner.Jitter.MAX_MS * ms, j.target());
+
+        // Data that follows too late to belong to the pile says nothing.
+        j = new AudioTuner.Jitter(20);
+        j.resumed(40 * ms, 1000);
+        for (int i = 0; i < 20; i++) {
+            j.arrived(10 * ms, 1001 + AudioTuner.Jitter.WATCH_MS);
+        }
+        eq(20 * ms, j.target());
+    }
+
+    /** A dry time of {@code gap} ms, then {@code more} 10 ms packets right after the first. */
+    private static void stalled(AudioTuner.Jitter j, int gap, int more) {
+        clock += 1000;
+        j.resumed(gap * AudioBuffer.BYTES_PER_MS, clock);
+        for (int i = 0; i < more; i++) {
+            j.arrived(10 * AudioBuffer.BYTES_PER_MS, clock);
+        }
+    }
+
+    /**
+     * Plays for {@code millis} with a read every 10 ms. {@code arrivals} says how many 10 ms
+     * packets arrive at a millisecond.
+     */
+    private static void play(AudioBuffer a, int millis, IntUnaryOperator arrivals) {
+        byte[] out = new byte[480 * 4];
+        for (int t = 0; t < millis; t++) {
+            clock++;
+            for (int i = arrivals.applyAsInt(t); i > 0; i--) {
+                a.offer(level(480, 100), clock);
+            }
+            if (t % 10 == 5) {
+                a.read(out);
+            }
+        }
+    }
+
+    private static void audioPauses() {
+        int ms = AudioBuffer.BYTES_PER_MS;
+
+        // 200 ms of sound and 200 ms of silence, which is not sent, in turn.
+        AudioBuffer a = new AudioBuffer(new AudioTuner.Jitter(20));
+        play(a, 20000, t -> t % 400 < 200 && t % 10 == 0 ? 1 : 0);
+        eq(true, a.dries() >= 40);
+        eq(20 * ms, a.start());
+
+        // The same with two packets at a time, as a capture in larger steps sends them.
+        a = new AudioBuffer(new AudioTuner.Jitter(20));
+        play(a, 20000, t -> t % 400 < 200 && t % 20 == 0 ? 2 : 0);
+        eq(20 * ms, a.start());
+
+        // Packets that are up to 9 ms late, without and with pauses.
+        int[] late = {9, 0, 6, 2, 8, 1, 7, 0, 3, 5};
+        a = new AudioBuffer(new AudioTuner.Jitter(20));
+        play(a, 20000, t -> t % 10 == late[t / 10 % late.length] ? 1 : 0);
+        eq(20 * ms, a.start());
+        play(a, 20000, t -> t % 400 < 200 && t % 10 == late[t / 10 % late.length] ? 1 : 0);
+        eq(20 * ms, a.start());
+
+        // A real stall: nothing for 100 ms, then all of it at once.
+        a = new AudioBuffer(new AudioTuner.Jitter(20));
+        play(a, 1000, t -> t % 10 != 0 ? 0 : t < 500 || t > 600 ? 1 : t == 600 ? 11 : 0);
+        eq(60 * ms, a.start());
+
+        // Four packets at a time, between pauses: no more than such a step needs.
+        a = new AudioBuffer(new AudioTuner.Jitter(20));
+        play(a, 20000, t -> t % 400 < 200 && t % 40 == 0 ? 4 : 0);
+        eq(true, a.start() > 20 * ms);
+        eq(true, a.start() <= 50 * ms);
+
+        // With the largest target, a short sound waits that long, not twice as long.
+        AudioTuner.Jitter j = new AudioTuner.Jitter(20);
+        for (int i = 0; i < 20; i++) {
+            stalled(j, 40, 11);
+        }
+        a = new AudioBuffer(j);
+        for (int i = 0; i < 3; i++) {
+            clock += 10;
+            a.offer(level(480, 100), clock);
+        }
+        byte[] out = new byte[480 * 4];
+        int silent = 0;
+        a.read(out);
+        while (at(out, 479) == 0 && silent < 100) {
+            silent++;
+            a.read(out);
+        }
+        eq(AudioTuner.Jitter.MAX_MS / 10, silent);
+    }
+
+    private static void calm(AudioTuner.Jitter j, int seconds) {
+        for (int i = 0; i < seconds * 100; i++) {
+            j.read(j.target(), 480 * 4);
+        }
+    }
+
+    /** Feeds the queue for the given time without new underruns; the number of changes. */
+    private static int quiet(AudioTuner.TrackQueue q, int underruns, int millis) {
+        int changes = 0;
+        for (int i = 0; i < millis / 5; i++) {
+            changes += q.update(underruns, 240) ? 1 : 0;
+        }
+        return changes;
+    }
+
+    private static void trackQueue() {
+        AudioTuner.TrackQueue q = new AudioTuner.TrackQueue(true, 240, 5772);
+        eq(240, q.chunk());
+        eq(480, q.frames());
+        eq(false, q.update(1, 240)); // warming up
+        eq(0, quiet(q, 1, 1000));
+        eq(true, q.update(2, 240));
+        eq(720, q.frames());
+        eq(false, q.update(3, 240)); // the same hiccup
+        quiet(q, 3, 500);
+        eq(true, q.update(4, 240));
+        eq(960, q.frames());
+        eq(0, quiet(q, 4, 29000));
+        eq(1, quiet(q, 4, 2000));
+        eq(720, q.frames());
+        eq(true, q.update(5, 240)); // too early: twice the wait from now on
+        eq(0, quiet(q, 5, 59000));
+        eq(1, quiet(q, 5, 2000));
+        quiet(q, 5, 600000);
+        eq(480, q.frames()); // not below the start
+        for (int i = 6; i < 60; i++) {
+            q.update(i, 9600);
+        }
+        eq(4800, q.frames());
+
+        q = new AudioTuner.TrackQueue(false, 240, 12493);
+        eq(480, q.chunk());
+        eq(1920, q.frames());
+        quiet(q, 0, 1000);
+        q.update(1, 480);
+        eq(2880, q.frames());
+
+        q = new AudioTuner.TrackQueue(true, 192, 4800);
+        eq(384, q.chunk());
+        eq(576, q.frames());
+        eq(480, new AudioTuner.TrackQueue(true, 0, 4800).frames());
+        eq(1000, new AudioTuner.TrackQueue(false, 240, 1000).frames());
+
+        eq(20, AudioTuner.outputMs(48000, 47040, 5_000_000, 5_000_000));
+        eq(10, AudioTuner.outputMs(48000, 47040, 5_000_000, 15_000_000));
+        eq(0, AudioTuner.outputMs(48000, 48000, 0, 1_000_000_000));
+    }
+
+    private static void penTap() {
+        PenTap tap = new PenTap(PenTap.UNDO);
+        eq(PenTap.OFF, tap.tap(0, false));
+        eq(PenTap.UNDO, tap.tap(0, true));
+        eq(PenTap.OFF, tap.tap(399, true));
+        eq(PenTap.UNDO, tap.tap(400, true));
+        // A flood gets through a few times a second at most.
+        int done = 0;
+        for (int t = 1000; t < 2000; t += 10) {
+            done += tap.tap(t, true) != PenTap.OFF ? 1 : 0;
+        }
+        eq(3, done);
+        eq(PenTap.OFF, new PenTap(PenTap.OFF).tap(5000, true));
+        eq(PenTap.ERASER, new PenTap(99).tap(5000, true));
+        eq(4, PenTap.names().length);
+    }
+
+    private static void tapEraser() {
+        Log log = new Log();
+        InputMapper m = mapper(log);
+        eq(true, m.toggleEraser());
+        eq(List.of(), log.take());
+        m.handle(penEvent(InputMapper.HOVER_MOVE, 0, 5, 5));
+        eq(0x301, log.keys.get(0));
+        eq(List.of("P 5,5 0.0 hover tilt 10,-20 flags 1"), log.take());
+        m.handle(penEvent(InputMapper.DOWN, 2, 5, 5));
+        log.take();
+        // While touching, the switch waits for the lift.
+        eq(false, m.toggleEraser());
+        m.handle(penEvent(InputMapper.MOVE, 2, 6, 6));
+        m.handle(penEvent(InputMapper.UP, 0, 6, 6));
+        eq(List.of("P 6,6 0.5 contact tilt 10,-20 flags 3", "P 6,6 0.0 tilt 10,-20 flags 1"),
+                log.take());
+        m.handle(penEvent(InputMapper.HOVER_MOVE, 0, 6, 6));
+        eq(List.of("P 6,6 0.0 hover tilt 10,-20"), log.take());
+        // The eraser end stays an eraser.
+        m.handle(penEvent(InputMapper.HOVER_MOVE, PenData.ERASER, 6, 6));
+        eq(List.of("P 6,6 0.0 hover tilt 10,-20 flags 1"), log.take());
+        // A new session starts with the pen.
+        InputMapper fresh = mapper(log);
+        fresh.handle(penEvent(InputMapper.HOVER_MOVE, 0, 5, 5));
+        eq(List.of("P 5,5 0.0 hover tilt 10,-20"), log.take());
+    }
+
+    private static void tapClickUndo() {
+        Log log = new Log();
+        InputMapper m = mapper(log);
+        eq(false, m.rightClick());
+        eq(List.of(), log.take());
+        m.handle(penEvent(InputMapper.HOVER_MOVE, 0, 5, 5));
+        log.take();
+        eq(true, m.rightClick());
+        eq(SendQueue.CRITICAL, log.keys.get(0));
+        eq(SendQueue.CRITICAL, log.keys.get(1));
+        eq(List.of("P 5,5 0.0 hover tilt 10,-20 flags 4", "P 5,5 0.0 hover tilt 10,-20"),
+                log.take());
+        m.handle(penEvent(InputMapper.DOWN, 0, 5, 5));
+        log.take();
+        m.rightClick();
+        eq(List.of("P 5,5 0.5 contact tilt 10,-20 flags 4",
+                "P 5,5 0.5 contact tilt 10,-20"), log.take());
+        m.releaseAll();
+        log.take();
+        eq(false, m.rightClick());
+
+        KeyState k = unpaced(log);
+        k.undo();
+        eq(List.of("D 113", "K 54", "U 113"), log.take());
+        k.down(114, 0, 0);
+        log.take();
+        k.undo();
+        eq(List.of("K 54"), log.take()); // the held Ctrl stays down
+        k.up(114);
+        k.down(54, 'z', 0);
+        log.take();
+        k.undo();
+        eq(List.of(), log.take());
+        k.releaseAll();
+        eq(List.of("U 54"), log.take());
+
+        // Shift, Alt and Meta would make it something else, with or without Ctrl.
+        for (int code : new int[] {59, 60, 57, 58, 117, 118}) {
+            k.down(code, 0, 0);
+            log.take();
+            k.undo();
+            eq(List.of(), log.take());
+            k.down(113, 0, 0);
+            log.take();
+            k.undo();
+            eq(List.of(), log.take());
+            k.releaseAll();
+            log.take();
+        }
+        k.undo();
+        eq(List.of("D 113", "K 54", "U 113"), log.take());
     }
 
     private static void soundSwitch() {
