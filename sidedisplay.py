@@ -261,18 +261,141 @@ def lua_str(s):
     return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+PLACES_FILE = os.path.join(
+    os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
+    "hypr-sidedisplay", "places.json")
+
+
+def monitor_rect(m):
+    """Logical x, y, w, h of one `hyprctl monitors -j` entry."""
+    w, h = m["width"], m["height"]
+    if m["transform"] % 2:
+        w, h = h, w
+    return m["x"], m["y"], round(w / m["scale"]), round(h / m["scale"])
+
+
+def active_monitors():
+    try:
+        return [m for m in json.loads(hypr("monitors", "-j", check=False)) if not m.get("disabled")]
+    except ValueError:
+        return []
+
+
+def gap(a, b):
+    """Distance between two rectangles, 0 when they touch."""
+    return (max(b[0] - a[0] - a[2], a[0] - b[0] - b[2], 0)
+            + max(b[1] - a[1] - a[3], a[1] - b[1] - b[3], 0))
+
+
+def overlap(a, b):
+    return (a[0] < b[0] + b[2] and b[0] < a[0] + a[2]
+            and a[1] < b[1] + b[3] and b[1] < a[1] + a[3])
+
+
+class PlaceMemory:
+    """Remembers where the user put a viewer's monitor, across reconnects.
+
+    The place is kept relative to the nearest real monitor, one per viewer and set of
+    connected monitors, since names and absolute coordinates change between sessions.
+    """
+
+    lock = threading.Lock()
+
+    def __init__(self, viewer, path=None):
+        self.viewer, self.path = viewer or "default", path or PLACES_FILE
+
+    def load(self):
+        try:
+            with open(self.path) as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def key(self, others):
+        return self.viewer + "|" + ",".join(sorted(m["name"] for m in others))
+
+    @staticmethod
+    def others(monitors):
+        return [m for m in monitors if not m["name"].startswith("SIDEDISPLAY-")]
+
+    def record(self, name, monitors):
+        others = self.others(monitors)
+        own = next((m for m in monitors if m["name"] == name), None)
+        if own is None or not others:
+            return
+        rect = monitor_rect(own)
+        if any(overlap(rect, monitor_rect(m)) for m in others):
+            return
+        anchor = min(others, key=lambda m: (gap(rect, monitor_rect(m)), m["name"]))
+        ax, ay = monitor_rect(anchor)[:2]
+        place = {"anchor": anchor["name"], "dx": rect[0] - ax, "dy": rect[1] - ay,
+                 "w": rect[2], "h": rect[3]}
+        with self.lock:
+            data = self.load()
+            if data.get(self.key(others)) == place:
+                return
+            data[self.key(others)] = place
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            tmp = self.path + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(data, f, indent=1)
+            os.replace(tmp, self.path)
+        log.info("remembered place of %s: %+d%+d from %s", name, place["dx"], place["dy"],
+                 place["anchor"])
+
+    def position(self, name, w, h, monitors):
+        """Hyprland position for a w x h (logical) monitor, or None if unknown or taken."""
+        others = self.others(monitors)
+        try:
+            place = self.load()[self.key(others)]
+            anchor = next(m for m in others if m["name"] == place["anchor"])
+            dx, dy = place["dx"], place["dy"]
+            # Left of or above the anchor: keep the facing edge when the size changed (rotation).
+            if dx + place["w"] <= 0:
+                dx += place["w"] - w
+            if dy + place["h"] <= 0:
+                dy += place["h"] - h
+        except (KeyError, TypeError, StopIteration):
+            return None
+        ax, ay = monitor_rect(anchor)[:2]
+        rect = (ax + dx, ay + dy, w, h)
+        if any(overlap(rect, monitor_rect(m)) for m in monitors if m["name"] != name):
+            return None
+        return f"{rect[0]}x{rect[1]}"
+
+
 class VirtualMonitor:
-    def __init__(self, name, width, height, fps, position, scale):
+    def __init__(self, name, width, height, fps, position, scale, places=None):
         self.name, self.width, self.height = name, width, height
         self.fps, self.position, self.scale = fps, position, scale
+        self.places = places
         self.transform = 0
         hypr("output", "create", "headless", name)
         self.apply()
 
+    def wanted_position(self):
+        if self.places:
+            w, h = round(self.width / self.scale), round(self.height / self.scale)
+            if self.transform % 2:
+                w, h = h, w
+            return self.places.position(self.name, w, h, active_monitors()) or self.position
+        return self.position
+
+    def remember_place(self):
+        """Store the current place, unless a config reload has just reset the output."""
+        if not self.places:
+            return
+        monitors = active_monitors()
+        own = next((m for m in monitors if m["name"] == self.name), None)
+        if own and (own["width"], own["height"], own["transform"]) == (
+                self.width, self.height, self.transform):
+            self.places.record(self.name, monitors)
+
     def apply(self):
         hypr("eval", "hl.monitor({ output = %s, mode = %s, position = %s, scale = %s, transform = %d })"
              % (lua_str(self.name), lua_str(f"{self.width}x{self.height}@{self.fps}"),
-                lua_str(self.position), self.scale, self.transform))
+                lua_str(self.wanted_position()), self.scale, self.transform))
 
     def set_transform(self, transform):
         if transform != self.transform:
@@ -535,7 +658,8 @@ class Session:
 
         if self.monitor is None:
             self.monitor = VirtualMonitor(self.monitor_name, width, height, a.refresh or fps,
-                                          a.position, a.scale)
+                                          a.position, a.scale,
+                                          PlaceMemory(instance) if a.position == "auto-right" else None)
             self.touch = TouchScreen(self.touch_name)
             self.keyboard = Keyboard(self.keyboard_name)
             time.sleep(0.3)  # let Hyprland pick up the new input device
@@ -655,11 +779,18 @@ class Session:
                 self.shutdown_socket()
 
     def ping_loop(self):
-        while not self.stop.wait(2.0):
+        for tick in itertools.count(1):
+            if self.stop.wait(2.0):
+                break
             try:
                 self.send_ping()
             except OSError:
                 break
+            if tick % 2 == 0:
+                try:
+                    self.monitor.remember_place()
+                except Exception as e:  # noqa: BLE001
+                    log.debug("remember place: %s", e)
 
     # ---- input ----
     def on_touch(self, hdr):
