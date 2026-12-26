@@ -34,6 +34,8 @@ Android viewer  ── UDP 28252 discovery ──▶  sidedisplay.py
   goes through `wtype`), and rotating the device rotates the output.
 * A pen acts as a graphics tablet, with pressure and a cursor that follows it while it hovers.
 * Over Wi-Fi or Tailscale the device can also play the computer's [audio](#audio).
+* A client with the [hypr-sidedisplay extension](PROTOCOL.md#7-hypr-sidedisplay-extension)
+  also gets pen tilt, eraser and side buttons, and audio over USB.
 
 The wire format is described in [PROTOCOL.md](PROTOCOL.md).
 
@@ -128,7 +130,7 @@ Options:
 --approval ask          ask | remember | off: confirm network devices (see Security)
 --tailscale ask         ask | off: recognise Tailscale devices (see below)
 --view-only             show the screen only; ignore touch, pen and keyboard
---audio sink            sink | mirror | off: what the device's audio button gets (see
+--audio sink            sink | mirror | off: what a device that asks for audio gets (see
                         Audio)
 --pen tablet            tablet | touch: the pen draws with pressure and hover, or acts
                         as a finger
@@ -210,7 +212,9 @@ window = 6
 ### Audio
 
 Tap the audio button in the spacedesk app while the display is connected, and tap it again
-to stop. This works over Wi-Fi and Tailscale only: the app has no audio over USB.
+to stop. This works over Wi-Fi and Tailscale only: the spacedesk app has no audio over USB.
+A client with the hypr-sidedisplay extension asks on the display connection instead, which
+works over USB too. The settings below apply to both.
 
 * `--audio sink` (default): a virtual speaker named after the device appears and becomes the
   default output, so the computer's sound plays on the tablet. When it goes away, the default
@@ -218,11 +222,12 @@ to stop. This works over Wi-Fi and Tailscale only: the app has no audio over USB
   output, unless you have chosen another one meanwhile.
 * `--audio mirror`: the tablet gets a copy of what the default output plays. Nothing is
   changed; the computer's speakers keep playing.
-* `--audio off`: the audio button gets nothing.
+* `--audio off`: a device that asks for audio gets nothing.
 
-Audio goes only to a device whose display is connected and allowed, from the same address; it
-never raises a prompt of its own. If one of the two connections comes over Tailscale, both
-have to be verified as the same node. It ends with the display session. The stream is
+Audio goes only to a device whose display is connected and allowed; it never raises a prompt
+of its own. The spacedesk app's audio connection must come from the same address as the
+display; if one of the two comes over Tailscale, both have to be verified as the same node.
+Audio ends with the display session. The stream is
 uncompressed (about 1.5 Mbit/s); if the network cannot keep up, old sound is dropped instead
 of building up a delay.
 
@@ -356,8 +361,10 @@ about behaviour with a real compositor or device.
 
 * The app's encrypted (password) mode is not supported; the server announces itself as
   unencrypted.
-* Audio only over Wi-Fi and Tailscale, not over USB, and only from the computer to the device.
-* The pen has pressure and hover, but no tilt, buttons or eraser: the app does not send them.
+* Audio only from the computer to the device. With the spacedesk app it works over Wi-Fi and
+  Tailscale only: no audio over USB.
+* With the spacedesk app the pen has pressure and hover, but no tilt, buttons or eraser: the
+  app does not send them.
 * Being a tablet pen, it no longer scrolls when dragged. Hyprland passes its contact only to
   applications with tablet support; in others (e.g. foot) the pen only moves the cursor, so
   click with a finger. `--pen touch` makes the pen a finger again.

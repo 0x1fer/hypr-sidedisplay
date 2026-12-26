@@ -158,7 +158,7 @@ server sends only AUDIO messages on it, no PING or VISIBILITY:
 The rest of the 128-byte header is zero. The payload is raw PCM: signed 16-bit little-endian,
 48000 Hz, stereo, interleaved. hypr-sidedisplay sends 10 ms (1920 bytes) per message and
 leaves out messages that would be all zeros; the gap lets the viewer play out what it has
-queued. Tapping the button again sends DISCONNECT. The viewer has no audio over USB.
+queued. Tapping the button again sends DISCONNECT. The spacedesk viewer has no audio over USB.
 
 ## 5. H.264
 
@@ -190,3 +190,63 @@ queued. Tapping the button again sends DISCONNECT. The viewer has no audio over 
   sends header and payload as separate bulk transfers.
 * Over USB the viewer understands FRAMEBUFFER, AUDIO, PING, DISPLAY_SETTINGS, VISIBILITY and
   DISCONNECT from the server.
+
+## 7. hypr-sidedisplay extension
+
+Not part of the spacedesk protocol: additions for hypr-sidedisplay's own Android client. The
+spacedesk viewer announces none of them and is served as described above. Older servers ignore
+all of it.
+
+### Capabilities
+
+A client that knows the extension writes into the 128-byte header of its IDENTIFICATION that
+carries the payload:
+
+| off | type | value |
+|---:|---|---|
+| 120 | 4 bytes | ASCII `HSD1` |
+| 124 | u32 | capability bits |
+
+Bit 0 (1): its PEN messages carry the extra fields below. Bit 1 (2): it can play AUDIO
+messages on the display connection. Without the magic the bits count as 0, and other bits are
+ignored. The server takes them from the first IDENTIFICATION with a payload that it accepts;
+they hold for the whole connection.
+
+### PEN extra fields
+
+Read only if bit 0 was announced; the fields documented above stay as they are.
+
+| off | type | value |
+|---:|---|---|
+| 40 | f32 | tilt x in degrees from the vertical, -90..90; positive: leans to the right of the picture |
+| 44 | f32 | tilt y, the same; positive: leans towards the bottom of the picture |
+| 48 | u32 | flags: 1 eraser end, 2 first side button held, 4 second side button held, 8 pen left the range |
+
+The tilt is already rotated like the coordinates; a value that is not finite counts as 0, one
+outside the range as its nearest end. With flag 8 the client sends in contact = 0 and
+hover = 0, and the pen leaves the range at once. The eraser end is a tool of its own: the pen
+leaves the range before the eraser enters it, and the other way round.
+
+### AUDIO on the display connection
+
+Only if bit 1 was announced. Viewer → server, header only:
+
+| off | type | value |
+|---:|---|---|
+| 0 | i32 | 14 |
+| 4 | u32 | 0 |
+| 8 | i32 | 1 start, 0 stop |
+
+The server then sends the AUDIO messages of section 4 (same PCM format, offset 8 = 0) on the
+same connection, over USB as well as TCP, until stop or the end of the session. They come
+between other messages, never inside one or between the parts of a split frame. Old sound is
+dropped if the connection cannot keep up. A few packets may still arrive after a stop.
+
+If sound is not allowed or not possible, the server answers with one AUDIO header with payload
+length 0 and offset 8 = 1 (refused): for a start before the connection is approved, with
+`--audio off`, and also later if the capture fails. The viewer may send start again. Starts
+that arrive faster than the server handles them may get one answer together.
+
+A second connection for audio (client type 3) keeps working for spacedesk. One display session
+never has both: a start on the display connection ends its audio connection, and while the
+sound is on the display connection a new audio connection is closed.

@@ -10,8 +10,11 @@ A display server compatible with the spacedesk Android viewer app:
   * recognises Tailscale devices by their WireGuard node identity and can remember them,
   * creates a headless Hyprland output with the viewer's resolution,
   * streams it as MJPEG or H.264 (captured and encoded by the sdcap helper),
-  * sends the desktop's audio to a network viewer that asks for it (pw-record),
+  * sends the desktop's audio to a viewer that asks for it (pw-record),
   * injects the viewer's touch, pen and keyboard events through uinput.
+
+Viewers that announce the hypr-sidedisplay extension also get pen tilt, eraser and side
+buttons, and audio on the display connection, over USB too.
 
 "sidedisplay.py status", "disconnect" and "forget-tailscale" talk to a running server.
 See PROTOCOL.md for the wire format.
@@ -79,6 +82,18 @@ STREAM_PAUSE = 1
 STREAM_PLAY = 2
 CLIENT_AUDIO = 3  # IDENTIFICATION client type of the viewer's audio connection
 
+# The hypr-sidedisplay extension (see PROTOCOL.md): announced in IDENTIFICATION.
+EXTENSION_MAGIC = b"HSD1"
+CAP_PEN = 1             # PEN messages carry tilt and flags
+CAP_AUDIO = 2           # AUDIO on the display connection
+PEN_ERASER = 1          # flags of a PEN message
+PEN_BUTTON = 2
+PEN_BUTTON2 = 4
+PEN_LEFT = 8            # the pen has left the range
+AUDIO_STOP = 0          # AUDIO from the viewer
+AUDIO_START = 1
+AUDIO_REFUSED = 1       # AUDIO without payload from the server
+
 # Viewer messages that act on the desktop; dropped until the connection is approved.
 INPUT_TYPES = frozenset({T_INPUT_MOUSE, T_INPUT_KEYBOARD, T_INPUT_TOUCH, T_INPUT_PEN})
 
@@ -106,6 +121,8 @@ SILENCE_TIMEOUT = 30.0   # no byte from a TCP viewer that used to answer pings
 WATCH_INTERVAL = 0.1
 INPUT_SETTLE = 0.3
 PEN_PROXIMITY_TIMEOUT = 0.5  # a pen that is not touching and sends nothing has left
+PEN_RETRY_INTERVAL = 0.25  # before a release that could not be written is tried again
+PEN_RETRY_LIMIT = 5        # tries by itself; then it waits for the next pen event or release
 RESTART_WINDOW = 30.0    # more than MAX_RESTARTS capture helper deaths in it end the session
 MAX_RESTARTS = 3
 SHAPE_RETRY_DELAY = 0.1  # before a new capturer if frames still have the old orientation
@@ -156,6 +173,7 @@ AUDIO_QUEUE = 8          # packets kept for a viewer that falls behind; older on
 AUDIO_MAX_AGE = 0.1      # seconds; a packet that has waited longer is not sent
 AUDIO_SNDBUF = 16384     # the kernel doubles it
 AUDIO_NOTSENT = 2048     # unsent bytes the kernel takes; with the queue at most 100 ms
+DISPLAY_NOTSENT = 16384  # the same for a display connection while it carries audio
 AUDIO_SINK_WAIT = 3.0    # for the virtual speaker to appear
 PACTL_TIMEOUT = 2.0
 PACTL_SHUTDOWN_TIMEOUT = 2.0  # for all pactl calls together while the server shuts down
@@ -215,6 +233,12 @@ def header(htype, payload_len=0):
     return h
 
 
+def capabilities(hdr):
+    """The extension's capability bits of an IDENTIFICATION header; unknown ones are dropped."""
+    magic, bits = struct.unpack_from("<4sI", hdr, 120)
+    return bits & (CAP_PEN | CAP_AUDIO) if magic == EXTENSION_MAGIC else 0
+
+
 def utf16_field(raw):
     """Decode the viewer's ASCII-in-UTF16 identification strings."""
     return raw.decode("utf-16-le", "ignore").split("\x00", 1)[0].strip()
@@ -238,9 +262,13 @@ def clean_text(text, limit=40):
 EV_SYN, EV_KEY, EV_ABS = 0x00, 0x01, 0x03
 SYN_REPORT = 0
 BTN_TOOL_PEN = 0x140
+BTN_TOOL_RUBBER = 0x141
 BTN_TOUCH = 0x14A
+BTN_STYLUS = 0x14B
+BTN_STYLUS2 = 0x14C
 ABS_X, ABS_Y = 0x00, 0x01
 ABS_PRESSURE = 0x18
+ABS_TILT_X, ABS_TILT_Y = 0x1A, 0x1B
 ABS_MT_SLOT = 0x2F
 ABS_MT_POSITION_X = 0x35
 ABS_MT_POSITION_Y = 0x36
@@ -263,11 +291,16 @@ PRESSURE_MAX = 4095
 # libinput takes the tip to be down from about 5 % of the pressure range on.
 PRESSURE_FLOOR = PRESSURE_MAX * 8 // 100
 PIXELS_PER_MM = 10  # assumed, to give the pen tablet a physical size
+TILT_MAX = 90       # tilt axes are in degrees, -90..90
+# libinput takes the resolution of a tilt axis as units per radian.
+TILT_RESOLUTION = round(180 / math.pi)
 
 
 class UInputDevice:
     def __init__(self, name, keys=(), abs_axes=(), props=(), resolution=None):
-        """resolution: {axis: units per mm}; libinput needs it to accept a tablet."""
+        """abs_axes: (axis, maximum) or (axis, maximum, minimum); a minimum needs resolution.
+        resolution: {axis: units per mm, or per radian for tilt}; libinput needs it to accept
+        a tablet."""
         self.fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
         try:
             self._setup(name, keys, abs_axes, props, resolution)
@@ -285,7 +318,7 @@ class UInputDevice:
         absmax = [0] * 64
         if abs_axes:
             fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_ABS)
-            for axis, maximum in abs_axes:
+            for axis, maximum, *_ in abs_axes:
                 fcntl.ioctl(self.fd, UI_SET_ABSBIT, axis)
                 absmax[axis] = maximum
         for p in props:
@@ -293,9 +326,10 @@ class UInputDevice:
         if resolution:  # struct uinput_setup and uinput_abs_setup
             fcntl.ioctl(self.fd, UI_DEV_SETUP, struct.pack(
                 "<HHHH80sI", BUS_VIRTUAL, 0x5344, 0x0001, 1, name.encode()[:79], 0))
-            for axis, maximum in abs_axes:
+            for axis, maximum, *minimum in abs_axes:
                 fcntl.ioctl(self.fd, UI_ABS_SETUP, struct.pack(
-                    "<H2x6i", axis, 0, 0, maximum, 0, 0, resolution.get(axis, 0)))
+                    "<H2x6i", axis, 0, minimum[0] if minimum else 0, maximum, 0, 0,
+                    resolution.get(axis, 0)))
         else:  # struct uinput_user_dev (legacy setup interface)
             dev = struct.pack("<80sHHHHi", name.encode()[:79], BUS_VIRTUAL, 0x5344, 0x0001, 1, 0)
             dev += struct.pack("<64i", *absmax) + bytes(64 * 4 * 3)
@@ -360,27 +394,39 @@ class TouchScreen:
         self.dev.close()
 
 
+def tilt_degrees(value):
+    """A tilt from the viewer as an axis value; 0 if it is not a finite number."""
+    return round(max(-TILT_MAX, min(TILT_MAX, value))) if math.isfinite(value) else 0
+
+
 class Pen:
     """Graphics tablet pen with pressure and hover, fed from the viewer's pen packets.
 
-    The viewer does not tell when the pen leaves, so one worker thread takes it out of
+    An extended pen also has tilt, two side buttons and an eraser end, which is a tool of its
+    own. spacedesk does not tell when the pen leaves, so one worker thread takes it out of
     range once it is not touching and nothing has arrived for a while."""
 
-    def __init__(self, name, width, height):
+    def __init__(self, name, width, height, extended=False):
         # Before the device is opened: a failure here must not leak its descriptor.
         self.cond = threading.Condition()  # guards the state below and writes to the device
         self.worker = threading.Thread(target=self.run, daemon=True)
-        self.dev = UInputDevice(
-            name,
-            keys=[BTN_TOOL_PEN, BTN_TOUCH],
-            abs_axes=[(ABS_X, ABS_MAX), (ABS_Y, ABS_MAX), (ABS_PRESSURE, PRESSURE_MAX)],
-            props=[INPUT_PROP_DIRECT],
-            resolution={ABS_X: max(1, ABS_MAX * PIXELS_PER_MM // width),
-                        ABS_Y: max(1, ABS_MAX * PIXELS_PER_MM // height)},
-        )
+        self.extended = extended
+        keys = [BTN_TOOL_PEN, BTN_TOUCH]
+        abs_axes = [(ABS_X, ABS_MAX), (ABS_Y, ABS_MAX), (ABS_PRESSURE, PRESSURE_MAX)]
+        resolution = {ABS_X: max(1, ABS_MAX * PIXELS_PER_MM // width),
+                      ABS_Y: max(1, ABS_MAX * PIXELS_PER_MM // height)}
+        if extended:
+            keys += [BTN_TOOL_RUBBER, BTN_STYLUS, BTN_STYLUS2]
+            abs_axes += [(ABS_TILT_X, TILT_MAX, -TILT_MAX), (ABS_TILT_Y, TILT_MAX, -TILT_MAX)]
+            resolution.update({ABS_TILT_X: TILT_RESOLUTION, ABS_TILT_Y: TILT_RESOLUTION})
+        self.dev = UInputDevice(name, keys=keys, abs_axes=abs_axes, props=[INPUT_PROP_DIRECT],
+                                resolution=resolution)
         self.near = False     # in range
+        self.tool = BTN_TOOL_PEN  # which one, while in range
+        self.held = []        # side buttons that are down
         self.down = False     # tip on the surface
-        self.deadline = None  # when to leave the range; None while down or out of range
+        self.deadline = None  # when the worker calls _leave(); None if it has nothing to do
+        self.retries = 0      # of a failed release, since the last event or release()
         self.closed = False
         self.failed = False   # a write error has been reported
         try:
@@ -389,9 +435,19 @@ class Pen:
             self.dev.close()
             raise
 
-    def update(self, x, y, pressure, contact):
-        """x, y: 0..ABS_MAX; pressure: 0..1, ignored unless in contact."""
+    def update(self, x, y, pressure, contact, tilt=(0.0, 0.0), flags=0):
+        """x, y: 0..ABS_MAX; pressure: 0..1, ignored unless in contact.
+
+        tilt (degrees) and flags (PEN_ERASER and the buttons) count for an extended pen only."""
         at = [(EV_ABS, ABS_X, x), (EV_ABS, ABS_Y, y)]
+        tool, buttons = BTN_TOOL_PEN, ()
+        if self.extended:
+            at += [(EV_ABS, ABS_TILT_X, tilt_degrees(tilt[0])),
+                   (EV_ABS, ABS_TILT_Y, tilt_degrees(tilt[1]))]
+            if flags & PEN_ERASER:
+                tool = BTN_TOOL_RUBBER
+            buttons = ((BTN_STYLUS, int(bool(flags & PEN_BUTTON))),
+                       (BTN_STYLUS2, int(bool(flags & PEN_BUTTON2))))
         value = 0
         if contact:
             pressure = max(0.0, min(1.0, pressure)) if math.isfinite(pressure) else 0.0
@@ -399,13 +455,20 @@ class Pen:
         with self.cond:
             if self.closed:
                 return
+            self.retries = 0
+            if self.near and self.tool != tool:
+                self._leave()  # one tool has to leave before the other one comes
+                if self.near:
+                    return     # it could not: never two tools at once
             if not self.near:
                 # A frame of its own: libinput takes pressure on entering for sensor wear.
-                self.near = self._emit(
-                    [(EV_KEY, BTN_TOOL_PEN, 1), *at, (EV_ABS, ABS_PRESSURE, 0)])
+                self.tool = tool
+                self.near = self._emit([(EV_KEY, tool, 1), *at, (EV_ABS, ABS_PRESSURE, 0)])
             if self._emit([*at, (EV_ABS, ABS_PRESSURE, value),
-                           (EV_KEY, BTN_TOUCH, 1 if contact else 0)]):
+                           (EV_KEY, BTN_TOUCH, 1 if contact else 0),
+                           *((EV_KEY, code, held) for code, held in buttons)]):
                 self.down = bool(contact)
+                self.held = [code for code, held in buttons if held]
             idle = self.deadline is None
             # No deadline in contact: a pen resting on the surface sends nothing.
             self.deadline = None if contact else time.monotonic() + PEN_PROXIMITY_TIMEOUT
@@ -413,9 +476,10 @@ class Pen:
                 self.cond.notify()  # otherwise the worker wakes in time by itself
 
     def release(self):
-        """Lift the tip and leave the range."""
+        """Lift the tip, let go of the buttons and leave the range."""
         with self.cond:
             if not self.closed:
+                self.retries = 0
                 self._leave()
 
     def _emit(self, events):
@@ -430,14 +494,28 @@ class Pen:
         return True
 
     def _leave(self):
-        """The caller holds cond."""
+        """The caller holds cond.
+
+        What could not be written stays recorded, and the worker tries again a few times."""
         self.deadline = None
-        if self.down:
-            self._emit([(EV_ABS, ABS_PRESSURE, 0), (EV_KEY, BTN_TOUCH, 0)])
-            self.down = False
+        lift = [(EV_ABS, ABS_PRESSURE, 0), (EV_KEY, BTN_TOUCH, 0)] if self.down else []
+        lift += [(EV_KEY, code, 0) for code in self.held]
+        if lift:
+            if not self._emit(lift):
+                self._retry()
+                return  # the tool does not leave while something is down
+            self.down, self.held = False, []
         if self.near:
-            self._emit([(EV_KEY, BTN_TOOL_PEN, 0)])
-            self.near = False
+            self.near = not self._emit([(EV_KEY, self.tool, 0)])
+            if self.near:
+                self._retry()
+
+    def _retry(self):
+        """The caller holds cond. A new pen event replaces the deadline set here."""
+        if self.retries < PEN_RETRY_LIMIT:
+            self.retries += 1
+            self.deadline = time.monotonic() + PEN_RETRY_INTERVAL
+            self.cond.notify()
 
     def run(self):
         with self.cond:
@@ -1009,8 +1087,14 @@ class TcpTransport:
     def send(self, header, payload=b""):
         self.sock.sendall(bytes(header) + payload)
 
+    def limit_unsent(self, limit):
+        """Unsent bytes the kernel takes before a send has to wait; 0: the system's default."""
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NOTSENT_LOWAT, limit)
+
     def send_last(self, header):
         """Send a farewell only as far as that is possible without waiting for the peer."""
+        with contextlib.suppress(OSError):
+            self.limit_unsent(0)  # the limit for audio would leave no room behind a frame
         self.sock.send(bytes(header), socket.MSG_DONTWAIT)
 
     def silent_for(self):
@@ -1091,7 +1175,8 @@ def speaker_description(model):
 
 
 class AudioStream:
-    """What one audio connection gets: a pw-record process and the thread that sends its PCM.
+    """What a viewer that listens gets: a pw-record process and the thread that sends its PCM,
+    here over an audio connection of its own (see DisplayStream for the other way).
 
     In "sink" mode the process is a virtual speaker, made the default output for as long as it
     runs; in "mirror" mode it records what the default output plays."""
@@ -1132,15 +1217,25 @@ class AudioStream:
         return self.closing or self.session.stop.is_set()
 
     def fail(self, reason):
-        """End the audio connection; the screen session is not affected."""
+        """End the sound; the screen session is not affected."""
         with self.cond:
             if self.failed or self.stopping():
                 return
             self.failed = True
         log.warning("audio for %s stopped: %s", self.session.transport.peer,
                     " ".join(str(reason).split()))
+        self.give_up()
+
+    def give_up(self):
+        """After a failure: end the audio connection."""
         self.session.stop.set()
         self.session.shutdown_socket()
+
+    def halt(self):
+        """Send nothing more, without waiting; close() does the rest."""
+        with self.cond:
+            self.closing = True
+            self.cond.notify_all()
 
     def run(self):
         try:
@@ -1185,16 +1280,23 @@ class AudioStream:
                 self.cond.wait_for(lambda: self.queue or self.ended or self.closing)
                 if self.ended or self.closing:
                     return
-                captured, chunk = self.queue.popleft()
-            if self.session.stop.is_set():
+            if not self.send_queued():
                 return
-            if time.monotonic() - captured > AUDIO_MAX_AGE:
-                continue  # sending had stalled: old sound would only add delay
-            try:
-                self.session.send(header(T_AUDIO, len(chunk)), chunk)
-            except OSError:  # logged, and the connection shut down, by transmit()
-                self.session.stop.set()
-                return
+
+    def send_queued(self):
+        """Send from the queue, which is not empty; False once no more can be sent."""
+        with self.cond:
+            captured, chunk = self.queue.popleft()
+        if self.session.stop.is_set():
+            return False
+        if time.monotonic() - captured > AUDIO_MAX_AGE:
+            return True  # sending had stalled: old sound would only add delay
+        try:
+            self.session.send(header(T_AUDIO, len(chunk)), chunk)
+        except OSError:  # logged, and the connection shut down, by transmit()
+            self.session.stop.set()
+            return False
+        return True
 
     def make_default(self):
         """Wait for the speaker to appear, then make it the default output."""
@@ -1251,14 +1353,12 @@ class AudioStream:
                     self.gate.base_sink = None
 
     def close(self):
-        """Restore the default output and reap pw-record. The caller has shut the connection
-        down, so that no send is blocked. A second caller waits for the first."""
+        """Restore the default output and reap pw-record. For an audio connection the caller
+        has shut it down, so that no send is blocked. A second caller waits for the first."""
         with self.close_lock:
             if self.closed:
                 return
-            with self.cond:
-                self.closing = True
-                self.cond.notify_all()
+            self.halt()
             if self.thread.ident is not None:
                 self.thread.join(AUDIO_JOIN)
             self.restore_default()  # while the speaker still exists
@@ -1273,6 +1373,185 @@ class AudioStream:
                 if not (self.reader and self.reader.is_alive()):
                     self.proc.stdout.close()
             self.closed = True
+
+
+class DisplayStream(AudioStream):
+    """An AudioStream on the display connection: its packets go between the video messages,
+    and a failure ends the sound only."""
+
+    def __init__(self, owner, mode, model):
+        super().__init__(owner.session, mode, model)
+        self.owner = owner
+
+    def stopping(self):
+        return self.closing or self.session.ended()
+
+    def give_up(self):
+        self.owner.failed(self)  # first: a halted stream that is still wanted gets replaced
+        self.halt()
+        self.owner.wake()  # a start may have come in between: the worker has to see the halt
+
+    def send_queued(self):
+        lock = self.session.send_lock
+        while not lock.acquire(timeout=WATCH_INTERVAL):  # a video frame may take long
+            if self.stopping():
+                return False
+        try:
+            with self.cond:
+                packets = list(self.queue)  # all: the next turn may be a whole frame away
+                self.queue.clear()
+            if self.stopping():
+                return False
+            self.session.transmit(self.fresh(packets))
+        except OSError:  # logged, and the connection shut down, by transmit()
+            return False
+        finally:
+            lock.release()
+        return True
+
+    def fresh(self, packets):
+        """The messages of those packets, each one judged right before it is sent: what has
+        waited behind the video or a slow packet is dropped, and nothing follows a stop."""
+        for captured, chunk in packets:
+            if self.stopping():
+                return
+            if time.monotonic() - captured <= AUDIO_MAX_AGE:
+                yield header(T_AUDIO, len(chunk)), chunk
+
+
+class DisplayAudio:
+    """The sound a viewer asks for on its display connection (see PROTOCOL.md).
+
+    A worker thread carries out the requests, so that the receive thread never waits for
+    pactl or for a send. The thread starts with the first request."""
+
+    def __init__(self, session):
+        self.session = session
+        self.cond = threading.Condition()  # guards the state below
+        self.wanted = False    # the viewer's latest request is a start that was allowed
+        self.refuse = False    # a refusal has to be sent
+        self.stream = None     # the DisplayStream; set and removed by the worker only
+        self.retired = False   # the session takes no more audio
+        self.thread = None
+
+    def request(self, start, allowed):
+        with self.cond:
+            if self.retired:
+                return
+            self.wanted = start and allowed
+            if start:
+                self.refuse = not allowed
+            if self.thread is None:
+                if not start:
+                    return
+                thread = threading.Thread(target=self.run, daemon=True)
+                try:
+                    thread.start()
+                except (RuntimeError, OSError, MemoryError) as e:
+                    log.warning("no audio for %s: %s", self.session.transport.peer, e)
+                    return
+                self.thread = thread
+            self.cond.notify_all()
+
+    def failed(self, stream):
+        """Called by a stream that cannot go on."""
+        with self.cond:
+            if stream is self.stream:
+                self.wanted, self.refuse = False, True
+                self.cond.notify_all()
+
+    def wake(self):
+        """Have the worker look at the state again."""
+        with self.cond:
+            self.cond.notify_all()
+
+    def retire(self):
+        """Take no more requests and send nothing more, without waiting."""
+        with self.cond:
+            self.retired = True
+            stream = self.stream
+            self.cond.notify_all()
+        if stream:
+            stream.halt()
+
+    def close(self):
+        """Returns once the default output is restored and pw-record is gone."""
+        self.retire()
+        if self.thread:
+            self.thread.join(CLOSE_TIMEOUT)
+
+    def work_due(self):
+        """The caller holds cond."""
+        if self.retired or self.refuse:
+            return True
+        if self.stream is None:
+            return self.wanted
+        return not self.wanted or self.stream.closing
+
+    def run(self):
+        while True:
+            with self.cond:
+                self.cond.wait_for(self.work_due)
+                if self.retired:
+                    break
+                refuse, self.refuse = self.refuse, False
+                stale = self.stream and (not self.wanted or self.stream.closing)
+            if stale:
+                self.end_stream()
+            if refuse:
+                self.send_refusal()  # after the last packet of the stream it ends
+            with self.cond:
+                begin = self.wanted and self.stream is None and not self.retired
+            if begin:
+                self.begin()
+        self.end_stream()
+
+    def begin(self):
+        session = self.session
+        old = session.gate.claim_audio(session)  # no audio connection joins from now on
+        if old:
+            old.stop_audio()  # first: it restores the default output the new stream reads
+        stream = DisplayStream(self, session.args.audio, session.model)
+        with self.cond:
+            start = self.wanted and not self.retired and not session.ended()
+            if start:
+                self.stream = stream
+            else:
+                self.wanted = False
+        if not start:
+            session.gate.unclaim_audio(session)
+            return
+        self.limit_unsent(DISPLAY_NOTSENT)
+        log.info("audio (%s) to %s", stream.mode, session.transport.peer)
+        stream.start()
+
+    def end_stream(self):
+        stream = self.stream
+        if stream is None:
+            return
+        stream.close()  # restores the default output
+        with self.cond:
+            self.stream = None
+        self.limit_unsent(0)
+        self.session.gate.unclaim_audio(self.session)
+
+    def limit_unsent(self, limit):
+        limit_unsent = getattr(self.session.transport, "limit_unsent", None)  # TCP only
+        if limit_unsent:
+            try:
+                limit_unsent(limit)
+            except OSError as e:
+                log.debug("cannot tune the connection for audio: %s", e)
+
+    def send_refusal(self):
+        if self.session.ended():
+            return
+        h = header(T_AUDIO)
+        struct.pack_into("<i", h, 8, AUDIO_REFUSED)
+        try:
+            self.session.send(h)
+        except OSError:
+            pass  # transmit() has ended the connection
 
 
 # --------------------------------------------------------------------------
@@ -1729,6 +2008,18 @@ class Gatekeeper:
             if audio.screen and audio.screen.audio is audio:
                 audio.screen.audio = None
 
+    def claim_audio(self, screen):
+        """Sound goes over the screen's own connection from now on: no audio connection may
+        join it. Returns the one it had, which the caller has to stop."""
+        with self.audio_lock:
+            screen.audio_on_display = True
+            old, screen.audio = screen.audio, None
+        return old
+
+    def unclaim_audio(self, screen):
+        with self.audio_lock:
+            screen.audio_on_display = False
+
     # ---- Tailscale nodes, by stable node ID ----
     def is_node_trusted(self, node_id, with_input):
         """Like is_trusted(), for a verified Tailscale node; read from the file every time."""
@@ -1971,6 +2262,7 @@ class Session:
         self.number = next(_session_ids)  # names the session on the control socket
         self.connected_at = time.monotonic()
         self.model = ""
+        self.caps = 0           # extension capabilities of the first identification
         self.codec = None       # of the capture helper in use
         self.last_fps = None
         self.last_rtt = None    # milliseconds
@@ -2052,7 +2344,9 @@ class Session:
         self.stream = None       # its AudioStream, once a screen session has taken it
         self.screen = None       # that screen session
         self.audio = None        # of a screen session: its audio connection
-        self.thread = None      # runs run(), set by whoever starts it
+        self.display_audio = DisplayAudio(self)  # sound on this connection
+        self.audio_on_display = False  # it is in use; guarded by gate.audio_lock
+        self.thread = None     # runs run(), set by whoever starts it
         self.reader_idle = threading.Event()  # nothing is inside transport.recv_exact()
         self.reader_idle.set()
         self.done = threading.Event()         # teardown is complete
@@ -2199,6 +2493,8 @@ class Session:
                     self.on_input(htype, hdr)
         elif htype == T_IDENTIFICATION:
             self.on_identification(hdr, payload)
+        elif htype == T_AUDIO and self.caps & CAP_AUDIO:
+            self.on_audio_request(hdr, payload, start)
         elif htype == T_FRAMEBUFFER_ACK:
             self.on_ack()
         elif htype in (T_ROTATION, T_EVT_DISPLAY_SETTINGS):
@@ -2319,6 +2615,7 @@ class Session:
         if not self.own_args:  # once: the prompt and the devices must agree on view-only
             self.args, self.own_args = session_args(self.args, model), True
             self.model = model
+            self.caps = capabilities(hdr)  # once: the pen device is made for them
             if not self.trusted:
                 # Restricting needs no proof: the address range is enough.
                 if in_tailscale_range(self.ip):
@@ -2404,10 +2701,28 @@ class Session:
         self.stream.start()
         log.info("audio (%s) to %s", screen.args.audio, self.transport.peer)
 
+    def may_play(self):
+        """Whether this screen session may be heard at all."""
+        return bool(self.approved and self.monitor and not self.monitor_retired
+                    and not self.ended() and self.args.audio != "off")
+
+    def on_audio_request(self, hdr, payload, start):
+        """AUDIO on the display connection: start or stop."""
+        value = struct.unpack_from("<i", hdr, 8)[0]
+        if payload or value not in (AUDIO_STOP, AUDIO_START):
+            log.debug("invalid audio request %d with %d bytes", value, len(payload))
+            return
+        with self.state_lock:  # not in the middle of an approval
+            # Like input, what was sent while the prompt was open does not count.
+            allowed = start >= self.input_from and self.may_play()
+        if value == AUDIO_START and not allowed:
+            log.info("no audio for %s: not allowed", self.transport.peer)
+        self.display_audio.request(value == AUDIO_START, allowed)
+
     def takes_audio(self, audio):
         """Whether this screen session may have that audio connection."""
-        if not (self.ip == audio.ip and self.approved and self.monitor and not self.monitor_retired
-                and not self.ended() and not audio.ended() and self.args.audio != "off"):
+        if not (self.ip == audio.ip and self.may_play() and not audio.ended()
+                and not self.audio_on_display):
             return False
         if self.via_tailscale or audio.via_tailscale:  # then both have to be that very node
             return bool(self.node and audio.node and self.node.id == audio.node.id)
@@ -2423,6 +2738,7 @@ class Session:
 
     def drop_audio(self):
         """Of a screen session: take no more audio, and end what there is without waiting."""
+        self.display_audio.retire()
         audio = self.gate.close_screen(self)
         if audio:
             audio.stop.set()
@@ -2853,7 +3169,8 @@ class Session:
                 self.keep("touch",TouchScreen(self.touch_name))
                 self.keep("keyboard", Keyboard(self.keyboard_name))
                 if a.pen == "tablet":
-                    self.keep("pen", Pen(self.pen_name, width, height))
+                    self.keep("pen", Pen(self.pen_name, width, height,
+                                         extended=bool(self.caps & CAP_PEN)))
                 time.sleep(INPUT_SETTLE)  # let Hyprland pick up the new input devices
                 self.check_open()
                 self.monitor.bind_device(self.touch_name)
@@ -3196,6 +3513,15 @@ class Session:
         pen, touch = self.pen, self.touch
         if not (pen or touch):
             return
+        tilt_x, tilt_y, flags = 0.0, 0.0, 0
+        if self.caps & CAP_PEN:
+            tilt_x, tilt_y, flags = struct.unpack_from("<ffI", hdr, 40)
+            if flags & PEN_LEFT:  # whatever else the message says
+                if pen:
+                    pen.release()
+                else:
+                    touch.update({})
+                return
         if pen and not self.playing.is_set():
             return  # a late contact would leave the pen pressed after the release on pause
         px, py = struct.unpack_from("<ff", hdr, 16)
@@ -3207,7 +3533,8 @@ class Session:
         x = max(0, min(ABS_MAX, int(px * ABS_MAX / vw)))
         y = max(0, min(ABS_MAX, int(py * ABS_MAX / vh)))
         if pen:  # a hover packet and a lift are alike here: not in contact
-            pen.update(x, y, struct.unpack_from("<f", hdr, 32)[0], in_contact)
+            pen.update(x, y, struct.unpack_from("<f", hdr, 32)[0], in_contact,
+                       (tilt_x, tilt_y), flags)
         else:    # --pen touch: the pen is a finger
             touch.update({0: (x, y)} if in_contact else {})
 
@@ -3276,6 +3603,9 @@ class Session:
             found.update(link="tailscale", tailscale=node.name)
         audio = self.audio
         stream = audio.stream if audio and not audio.stop.is_set() else None
+        own = self.display_audio.stream
+        if own and not own.closing:
+            stream = own
         found["audio"] = stream.mode if stream else "off"
         return found
 
@@ -3342,6 +3672,7 @@ class Session:
             self.discard_capturer()  # normally done by the stream thread already
             self.remove_devices()
             self.remove_monitor()
+            self.display_audio.close()  # after the monitor: pactl may be slow
         finally:
             if locked:
                 self.state_lock.release()
@@ -3830,8 +4161,8 @@ def build_parser():
     p.add_argument("--view-only", action="store_true",
                    help="ignore touch, pen and keyboard input from viewers")
     p.add_argument("--audio", choices=["sink", "mirror", "off"], default="sink",
-                   help="audio for a network viewer that asks: play into a virtual speaker on "
-                        "the device (default), copy the default output, or none")
+                   help="audio for a viewer that asks: play into a virtual speaker on the "
+                        "device (default), copy the default output, or none")
     p.add_argument("--pen", choices=["tablet", "touch"], default="tablet",
                    help="the pen is a drawing tablet with pressure and hover (default), or acts "
                         "as a finger")

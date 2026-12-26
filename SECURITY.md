@@ -37,6 +37,11 @@ acted on. On an ordinary network the address and the ID are no proof: whoever ca
 example another program on the approved device or behind the same NAT that knows the ID, gets
 the computer's audio and replaces the device's audio connection. `--audio off` rules this out.
 
+A client with the hypr-sidedisplay extension (see PROTOCOL.md) gets the audio on the display
+connection itself, over USB too. It is heard only while that connection is approved, and
+`--audio off` applies to it as well. While it listens, no audio connection is taken next to
+its session; at other times the rule above applies to it like to any display session.
+
 ## Tailscale devices
 
 A device allowed with "Always allow" gets the screen, and input unless it was allowed

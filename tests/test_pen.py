@@ -261,6 +261,91 @@ class InSession(PenCase):
         pen.release()
         self.assertEqual(pen.dev.frames[-2:], [LIFT, OUT_OF_RANGE])
 
+    def test_failed_release_is_tried_again(self):
+        pen = sd.Pen("sidedisplay-pen-1", 800, 600, extended=True)
+        self.addCleanup(pen.close)
+        pen.update(1, 2, 0.5, 1, flags=sd.PEN_BUTTON)
+        with mock.patch.object(pen.dev, "emit", side_effect=OSError("write failed")), \
+                self.assertLogs(sd.log, "WARNING"):
+            pen.release()
+        pen.release()
+        self.assertEqual(pen.dev.frames[-2:],
+                         [[*LIFT, (sd.EV_KEY, sd.BTN_STYLUS, 0)], OUT_OF_RANGE])
+        count = len(pen.dev.frames)
+        pen.release()  # nothing is left to let go of
+        self.assertEqual(len(pen.dev.frames), count)
+
+    def test_failed_leaving_is_tried_again(self):
+        pen = self.pen()
+        pen.update(1, 2, 0.0, 0)
+        with mock.patch.object(pen.dev, "emit", side_effect=OSError("write failed")), \
+                self.assertLogs(sd.log, "WARNING"):
+            pen.release()
+        pen.release()
+        self.assertEqual(pen.dev.frames[-1], OUT_OF_RANGE)
+
+    def test_worker_retries_a_failed_release(self):
+        self.patch("PEN_RETRY_INTERVAL", 0.01)
+        for contact, expected in ((1, [LIFT, OUT_OF_RANGE]), (0, [OUT_OF_RANGE])):
+            with self.subTest(contact=contact):
+                pen = self.pen()
+                pen.update(1, 2, 0.5, contact)
+                real, failures = pen.dev.emit, [OSError("write failed")] * 2
+
+                def flaky(events):
+                    if failures:
+                        raise failures.pop()
+                    real(events)
+
+                with mock.patch.object(pen.dev, "emit", side_effect=flaky), \
+                        self.assertLogs(sd.log, "WARNING"):
+                    pen.release()  # once: the rest is up to the worker
+                    wait_until(lambda: not pen.near, what="the retry")
+                self.assertEqual(pen.dev.frames[-len(expected):], expected)
+
+    def test_retries_are_limited(self):
+        self.patch("PEN_RETRY_INTERVAL", 0.01)
+        pen = self.pen()
+        pen.update(1, 2, 0.5, 1)
+        with mock.patch.object(pen.dev, "emit", side_effect=OSError("write failed")) as emit, \
+                self.assertLogs(sd.log, "WARNING") as logs:
+            pen.release()
+            wait_until(lambda: pen.deadline is None, what="giving up")
+            self.assertEqual(emit.call_count, 1 + sd.PEN_RETRY_LIMIT)
+        self.assertEqual(len(logs.records), 1)
+        self.assertTrue(pen.near and pen.down)  # for the next event or release
+
+    def test_a_new_event_replaces_the_retry(self):
+        self.patch("PEN_RETRY_INTERVAL", 30.0)
+        pen = self.pen()
+        pen.update(1, 2, 0.5, 1)
+        with mock.patch.object(pen.dev, "emit", side_effect=OSError("write failed")), \
+                self.assertLogs(sd.log, "WARNING"):
+            pen.release()
+        pen.update(1, 2, 0.5, 1)
+        self.assertIsNone(pen.deadline)
+        self.assertTrue(pen.near and pen.down)
+
+    def test_close_does_not_wait_for_a_retry(self):
+        self.patch("PEN_RETRY_INTERVAL", 30.0)
+        pen = self.pen()
+        pen.update(1, 2, 0.5, 1)
+        with mock.patch.object(pen.dev, "emit", side_effect=OSError("write failed")), \
+                self.assertLogs(sd.log, "WARNING"):
+            pen.release()
+        pen.close()
+        self.assertFalse(pen.worker.is_alive())
+        self.assertEqual(pen.dev.frames[-2:], [LIFT, OUT_OF_RANGE])
+
+    def test_close_tries_a_failing_release_once(self):
+        pen = self.pen()
+        pen.update(1, 2, 0.5, 1)
+        with mock.patch.object(pen.dev, "emit", side_effect=OSError("write failed")) as emit, \
+                self.assertLogs(sd.log, "WARNING"):
+            pen.close()
+        self.assertEqual(emit.call_count, 1)
+        self.assertTrue(pen.dev.closed)
+
     def test_session_end(self):
         v = self.viewer(trusted=True)
         v.send(identification() + pen_packet(**DOWN))
