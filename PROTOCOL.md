@@ -143,6 +143,23 @@ capturing the next frame caps the frame rate at 1 / (capture + round trip + deco
 * EVT_DISPLAY_SETTINGS: offset 8 = 1 pause, 2 play.
 * FRAMEBUFFER_ACK: no fields.
 
+### Audio
+
+The viewer's audio button opens a **second TCP connection** to the same port while the display
+connection is up. It sends IDENTIFICATION with client type 3 and a payload that may be shorter
+than 334 bytes; bytes 0–77 are the same GUID as on the display connection. From then on the
+server sends only AUDIO messages on it, no PING or VISIBILITY:
+
+| off | value |
+|---:|---|
+| 0 | 14 |
+| 4 | payload length |
+
+The rest of the 128-byte header is zero. The payload is raw PCM: signed 16-bit little-endian,
+48000 Hz, stereo, interleaved. hypr-sidedisplay sends 10 ms (1920 bytes) per message and
+leaves out messages that would be all zeros; the gap lets the viewer play out what it has
+queued. Tapping the button again sends DISCONNECT. The viewer has no audio over USB.
+
 ## 5. H.264
 
 * Each FRAMEBUFFER payload is one Annex-B access unit; compression = 4, the rectangle covers

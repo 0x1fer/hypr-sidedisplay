@@ -1,0 +1,48 @@
+# hypr-sidedisplay configuration. Copy to ~/.config/hypr-sidedisplay/config.toml
+# (or $XDG_CONFIG_HOME/hypr-sidedisplay/config.toml). It is read once, at startup.
+#
+# Keys are the long command line options without "--"; switches take true or false.
+# The command line wins over a device section, which wins over the top level.
+
+#position = "auto-right"
+#scale = 1.5
+#quality = 80
+#subsampling = 2
+#fps = 30
+#window = 3
+#codec = "auto"
+#jpeg-parts = 4
+#full-frames = false
+#pen = "tablet"
+#view-only = false
+#audio = "sink"        # "sink", "mirror" or "off"
+#no-remember-layout = false
+# "--tailscale off" is written tailscale = "off" here, instead of a [tailscale] section.
+
+#approval = "ask"
+#usb-devices = "ask"
+#no-usb = false
+#no-discovery = false
+#name = "my-desktop"
+#bind = "0.0.0.0"
+#port = 28252
+#verbose = false
+
+# Settings for verified Tailscale connections; they win over a device section.
+# Only codec, fps, quality, subsampling, window, scale, jpeg-parts, full-frames, audio and
+# view-only are allowed here. Without any codec setting, such a connection uses H.264.
+
+#[tailscale]
+#fps = 30
+#quality = 70
+#window = 6
+
+# Settings for one tablet model, matched exactly (see the "identification" log line).
+# Only position, scale, quality, subsampling, fps, window, codec, jpeg-parts, full-frames,
+# pen, audio and view-only are allowed here. The device names its own model, so this is a
+# convenience, not a security rule. view-only can be turned on here, never off.
+
+#[device."TXZ-W09"]
+#scale = 2.0
+#quality = 90
+#view-only = true

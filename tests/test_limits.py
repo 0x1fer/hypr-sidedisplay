@@ -51,7 +51,7 @@ class Deadline(Case):
     def test_other_client_types_do_not_stop_it(self):
         self.patch("IDENT_TIMEOUT", 0.2)
         v = self.viewer()
-        v.send(identification(client_type=3))
+        v.send(identification(client_type=1))  # web display; 3 is audio, see test_audio.py
         v.consumed()
         self.assertEqual(v.read_to_end(), [])
         v.thread.join(3)

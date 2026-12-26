@@ -1,0 +1,42 @@
+# Maintainer: hypr-sidedisplay contributors
+
+pkgname=hypr-sidedisplay-git
+_pkgname=hypr-sidedisplay
+pkgver=r0.0000000
+pkgrel=1
+pkgdesc='Use an Android tablet or phone as an extra Hyprland monitor (spacedesk viewer)'
+arch=('x86_64')
+url='https://github.com/0x1fer/hypr-sidedisplay'
+license=('MIT')
+depends=('hyprland>=0.56' 'wayland' 'libjpeg-turbo' 'ffmpeg' 'libusb' 'libnotify' 'python>=3.11')
+makedepends=('git')
+optdepends=('wtype: Unicode text input'
+            'pipewire-audio: audio (pw-record)'
+            'pipewire-pulse: audio (sound server for pactl)'
+            'libpulse: audio (pactl)'
+            'tailscale: connect from another network')
+provides=("$_pkgname")
+conflicts=("$_pkgname")
+install=$_pkgname.install
+source=("$_pkgname::git+$url.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$_pkgname"
+  printf 'r%s.%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+build() {
+  cd "$_pkgname"
+  make
+}
+
+check() {
+  cd "$_pkgname"
+  python -B -m unittest discover -s tests
+}
+
+package() {
+  cd "$_pkgname"
+  make DESTDIR="$pkgdir" PREFIX=/usr install
+}

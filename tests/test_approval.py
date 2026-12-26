@@ -253,7 +253,7 @@ class ViewerState(Case):
         self.assertTrue(v.session.playing.is_set())
         self.approve(v)
         self.assertEqual(v.session.monitor.transform, 2)
-        self.assertEqual(self.transforms(), ["0", "2"])
+        self.assertEqual(self.transforms(), ["2"])  # turned from the first monitor rule on
         self.assertFalse(v.session.playing.is_set())
 
     def test_play_after_pause_before_approval(self):
@@ -433,7 +433,11 @@ class Text(Case):
         v.send(identification(model=self.HOSTILE))
         body = self.prompt().argv[-1]
         self.assertIn("&lt;b&gt;Evil&lt;/b&gt; &amp; gnp", body)
-        for bad in ("<", ">", "\u202e", "\u2066", "\n", "\x1b", "\u200b", "\\", "x" * 41):
+        lines = body.split("\n")  # the server's sentence and the name; the model adds none
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[1].startswith("Calls itself: “&lt;b&gt;"), lines[1])
+        for bad in ("<", ">", "\u202e", "\u2066", "\r", "\u2028", "\x1b", "\u200b", "\\",
+                    "x" * 41):
             self.assertNotIn(bad, body)
 
 

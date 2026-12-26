@@ -1,6 +1,7 @@
 """Fakes and a base test case: no hyprctl, notify-send, uinput, sdcap or real network."""
 
 import argparse
+import atexit
 import os
 import re
 import signal
@@ -18,6 +19,14 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import sidedisplay as sd  # noqa: E402
 
+# No test may read or write the user's configuration, state or runtime directory, also not
+# outside of a Case.
+_private = tempfile.TemporaryDirectory(prefix="sidedisplay-tests-")
+atexit.register(_private.cleanup)
+os.environ.update(XDG_CONFIG_HOME=_private.name, XDG_STATE_HOME=_private.name,
+                  XDG_RUNTIME_DIR=_private.name)
+os.environ.pop("HYPRLAND_INSTANCE_SIGNATURE", None)
+
 KEY_A, KEY_B = 29, 30            # Android key codes
 LINUX_A, LINUX_B = 30, 48
 
@@ -33,7 +42,8 @@ def wait_until(predicate, timeout=3.0, what="condition"):
 def make_args(**overrides):
     values = dict(approval="ask", view_only=False, quality=None, subsampling=None, fps=None,
                   window=3, codec="auto", full_frames=False, position="auto-right", scale=1.0,
-                  jpeg_parts=4, pen="tablet")
+                  jpeg_parts=4, pen="tablet", tailscale="ask", audio="sink",
+                  no_remember_layout=True)  # test_layout.py turns it on
     values.update(overrides)
     return argparse.Namespace(**values)
 
@@ -378,7 +388,8 @@ class Case(unittest.TestCase):
         self.patch("PING_INTERVAL", 0.05)
         self.patch("INPUT_SETTLE", 0.0)
         # Nothing may reach the user's Hyprland.
-        env = mock.patch.dict(os.environ, {"XDG_STATE_HOME": self.tmp.name,
+        env = mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": self.tmp.name,
+                                           "XDG_STATE_HOME": self.tmp.name,
                                            "XDG_RUNTIME_DIR": self.tmp.name,
                                            "HYPRLAND_INSTANCE_SIGNATURE": "test"})
         env.start()

@@ -7,17 +7,22 @@ A display server compatible with the spacedesk Android viewer app:
   * accepts the viewer over TCP or USB (Android Open Accessory, see usb_aoa.py),
   * asks on the desktop before a network viewer gets the screen or may send input, and
     before a newly plugged in Android device is switched into accessory mode,
+  * recognises Tailscale devices by their WireGuard node identity and can remember them,
   * creates a headless Hyprland output with the viewer's resolution,
   * streams it as MJPEG or H.264 (captured and encoded by the sdcap helper),
+  * sends the desktop's audio to a network viewer that asks for it (pw-record),
   * injects the viewer's touch, pen and keyboard events through uinput.
 
+"sidedisplay.py status", "disconnect" and "forget-tailscale" talk to a running server.
 See PROTOCOL.md for the wire format.
 """
 
 import argparse
 import collections
+import contextlib
 import fcntl
 import html
+import ipaddress
 import itertools
 import json
 import logging
@@ -35,6 +40,7 @@ import tempfile
 import termios
 import threading
 import time
+import tomllib
 import unicodedata
 
 PORT = 28252
@@ -70,6 +76,7 @@ PING_ECHO_REQUEST = 1
 PING_ECHO_REPLY = 2
 STREAM_PAUSE = 1
 STREAM_PLAY = 2
+CLIENT_AUDIO = 3  # IDENTIFICATION client type of the viewer's audio connection
 
 # Viewer messages that act on the desktop; dropped until the connection is approved.
 INPUT_TYPES = frozenset({T_INPUT_MOUSE, T_INPUT_KEYBOARD, T_INPUT_TOUCH, T_INPUT_PEN})
@@ -121,9 +128,61 @@ KEEPALIVE_COUNT = 4
 TCP_USER_TIMEOUT_MS = 30000
 MAX_KEY_QUEUE = 256
 WTYPE_TIMEOUT = 5.0
+KEY_CANCEL_WAIT = 0.2  # for the key or text the keyboard worker is in the middle of
 DISCOVERY_RETRY = 0.2
 DISCOVERY_LOG_INTERVAL = 60.0
 MAX_DISCOVERY_SEEN = 1024
+
+# Audio: raw s16le PCM, 48 kHz stereo, in packets of 10 ms.
+PW_RECORD = "pw-record"
+PACTL = "pactl"
+AUDIO_CHUNK = 1920
+AUDIO_QUEUE = 8          # packets kept for a viewer that falls behind; older ones are dropped
+AUDIO_MAX_AGE = 0.1      # seconds; a packet that has waited longer is not sent
+AUDIO_SNDBUF = 16384     # the kernel doubles it
+AUDIO_NOTSENT = 2048     # unsent bytes the kernel takes; with the queue at most 100 ms
+AUDIO_SINK_WAIT = 3.0    # for the virtual speaker to appear
+PACTL_TIMEOUT = 2.0
+PACTL_SHUTDOWN_TIMEOUT = 2.0  # for all pactl calls together while the server shuts down
+AUDIO_JOIN = 5.0         # for a capture thread; it may be waiting for pactl
+SPEAKER_PREFIX = "sidedisplay-audio-"  # node names of the virtual speakers
+
+# Settings. The ranges apply to the command line and the configuration file alike.
+RANGES = {"port": (1, 65535), "quality": (1, 100), "fps": (1, 240), "window": (1, 64),
+          "scale": (0.1, 10.0)}
+# What a [device."MODEL"] section may set. The viewer names its own model, so nothing that
+# decides who gets in or what the server does belongs here.
+DEVICE_SETTINGS = frozenset({"position", "scale", "quality", "subsampling", "fps", "window",
+                             "codec", "jpeg_parts", "full_frames", "pen", "view_only",
+                             "audio"})
+# What the [tailscale] section may set, for verified Tailscale connections.
+TAILSCALE_SETTINGS = frozenset({"codec", "fps", "quality", "subsampling", "window", "scale",
+                                "jpeg_parts", "full_frames", "view_only", "audio"})
+
+# Tailscale identity. A connection counts only if it also arrived on this interface.
+TAILSCALE = "tailscale"
+TAILSCALE_INTERFACE = "tailscale0"
+TAILSCALE_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+WHOIS_TIMEOUT = 3.0
+STATE_LOCK_TIMEOUT = 2.0  # for another process that is changing the saved Tailscale nodes
+NOTIFY_TIMEOUT = 10.0  # for an informational notify-send
+IP_PKTINFO = 8         # linux/in.h; not in the socket module
+IP_PKTOPTIONS = 9
+
+# Remembered monitor positions.
+MAX_LAYOUTS = 32
+MAX_COORDINATE = 100000
+LAYOUT_TIMEOUT = 0.5  # for hyprctl while a session ends or changes its monitor
+PLACEMENT_WAIT = 2.0  # for another session's new monitor, before taking the default position
+CREATE_WAIT = 3.0     # for a monitor still being created when it has to go
+
+# Control socket.
+CONTROL_SOCKET = "hypr-sidedisplay.sock"
+CONTROL_TIMEOUT = 1.0          # for a client to send its request, and again to take the answer
+CONTROL_CLIENTS = 8            # served at once
+CONTROL_MAX_REQUEST = 1024
+CONTROL_MAX_REPLY = 1024 * 1024
+CONTROL_CLIENT_TIMEOUT = 5.0   # for status and disconnect to get their answer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SDCAP = os.path.join(HERE, "build", "sdcap")
@@ -419,6 +478,8 @@ class Keyboard:
         self.pressed = set()              # keys that are down on the device
         self.closing = False
         self.dropping = False
+        self.typing = None                # the latest wtype process
+        self.applying = threading.Lock()  # held by the worker while it presses or types
         self.worker = threading.Thread(target=self.run, daemon=True)
         try:
             self.worker.start()
@@ -472,11 +533,15 @@ class Keyboard:
                 while isinstance(item, str) and self.queue and isinstance(self.queue[0], str):
                     item += self.queue.popleft()
             try:
-                if isinstance(item, str):
-                    self.type_text(item)
-                else:
-                    for code, value in item:
-                        self.emit(code, value)
+                with self.applying:  # after cancel(), only releases get through
+                    if not isinstance(item, str):
+                        for code, value in item:
+                            with self.cond:  # the last look before a key goes down
+                                if value and self.closing:
+                                    continue
+                            self.emit(code, value)  # not under the lock: it may hang
+                    elif not self.closing:
+                        self.type_text(item)
             except (OSError, ValueError) as e:
                 log.warning("keyboard input failed: %s", e)
 
@@ -485,7 +550,11 @@ class Keyboard:
         (self.pressed.add if value else self.pressed.discard)(code)
 
     def type_text(self, text):
-        proc = subprocess.Popen([self.wtype, "--", text], stdin=subprocess.DEVNULL)
+        with self.cond:  # cancel() either finds the process or it is never started
+            if self.closing:
+                return
+            proc = self.typing = subprocess.Popen([self.wtype, "--", text],
+                                                  stdin=subprocess.DEVNULL)
         deadline = time.monotonic() + WTYPE_TIMEOUT
         while not self.closing and time.monotonic() < deadline:
             try:
@@ -498,11 +567,22 @@ class Keyboard:
         if not self.closing:
             log.warning("wtype did not finish in time")
 
-    def close(self):
+    def cancel(self):
+        """Press and type nothing any more; close() releases what is down. Waits briefly for
+        a key or text the worker is in the middle of; False if that is still going on."""
         with self.cond:
             self.closing = True
             self.queue.clear()
+            if self.typing:
+                self.typing.kill()  # does nothing once it has been waited for
             self.cond.notify_all()
+        if not self.applying.acquire(timeout=KEY_CANCEL_WAIT):
+            return False
+        self.applying.release()
+        return True
+
+    def close(self):
+        self.cancel()
         self.worker.join(1.0)
         try:
             for code in list(self.pressed):
@@ -540,10 +620,10 @@ def remove_output(name):
 
 
 class VirtualMonitor:
-    def __init__(self, name, width, height, fps, position, scale):
+    def __init__(self, name, width, height, fps, position, scale, transform=0):
         self.name, self.width, self.height = name, width, height
         self.fps, self.position, self.scale = fps, position, scale
-        self.transform = 0
+        self.transform = transform
         self.rate_offset = 0  # 0 or 1 Hz above fps, see set_transform()
         try:
             hypr("output", "create", "headless", name)
@@ -735,6 +815,7 @@ class TcpTransport:
         self.received = 0  # bytes taken out of the socket so far
         self.last_received = time.monotonic()
         self.count_lock = threading.Lock()
+        self.interface = arrival_interface(sock)  # None if the kernel does not say
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         # Keep urgent (out-of-band) data in the stream: otherwise FIONREAD only counts up to
         # the urgent mark, and arrived() would miss input queued behind it.
@@ -746,6 +827,11 @@ class TcpTransport:
                               (socket.TCP_KEEPCNT, KEEPALIVE_COUNT),
                               (socket.TCP_USER_TIMEOUT, TCP_USER_TIMEOUT_MS)):
             sock.setsockopt(socket.IPPROTO_TCP, option, value)
+
+    def tune_for_audio(self):
+        """Keep little audio queued in the kernel: what waits there only adds delay."""
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, AUDIO_SNDBUF)
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NOTSENT_LOWAT, AUDIO_NOTSENT)
 
     def send(self, header, payload=b""):
         self.sock.sendall(bytes(header) + payload)
@@ -795,6 +881,329 @@ class TcpTransport:
 
 
 # --------------------------------------------------------------------------
+# Audio
+# --------------------------------------------------------------------------
+
+_audio_ids = itertools.count(1)
+_captures = set()                  # pw-record processes not reaped yet
+_captures_lock = threading.Lock()
+_pactl_deadline = None             # set while the server shuts down
+
+
+def pactl(*args):
+    """The output of a pactl command; OSError or RuntimeError if it fails."""
+    timeout = PACTL_TIMEOUT
+    if _pactl_deadline is not None:
+        timeout = min(timeout, _pactl_deadline - time.monotonic())
+        if timeout <= 0:
+            raise RuntimeError(f"pactl {' '.join(args)}: no time left at shutdown")
+    try:
+        r = subprocess.run([PACTL, *args], capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"pactl {' '.join(args)}: no answer within {timeout:.2g} s") from None
+    if r.returncode != 0:
+        raise RuntimeError(f"pactl {' '.join(args)}: {' '.join(r.stderr.split())}")
+    return r.stdout.strip()
+
+
+def sink_names():
+    lines = pactl("list", "short", "sinks").splitlines()
+    return {fields[1] for fields in (line.split("\t") for line in lines) if len(fields) > 1}
+
+
+def speaker_description(model):
+    """The viewer's model name, safe inside a quoted string of a PipeWire property list."""
+    name = "".join(c for c in clean_text(model) if c not in "\"'\\{}")
+    return name.strip() or "Android device"
+
+
+class AudioStream:
+    """What one audio connection gets: a pw-record process and the thread that sends its PCM.
+
+    In "sink" mode the process is a virtual speaker, made the default output for as long as it
+    runs; in "mirror" mode it records what the default output plays."""
+
+    def __init__(self, session, mode, model):
+        self.session, self.mode = session, mode
+        self.gate = session.gate
+        self.name = f"{SPEAKER_PREFIX}{next(_audio_ids)}"
+        self.description = speaker_description(model)
+        self.previous = None    # default output before the speaker existed, "sink" mode only
+        self.proc = None
+        self.reader = None
+        self.cond = threading.Condition()  # guards the queue and the flags
+        self.queue = collections.deque(maxlen=AUDIO_QUEUE)
+        self.ended = False      # the capture is over
+        self.closing = False
+        self.failed = False     # the one warning has been logged
+        self.close_lock = threading.Lock()
+        self.closed = False
+        self.thread = threading.Thread(target=self.run, daemon=True)
+
+    def start(self):
+        try:
+            self.thread.start()
+        except (RuntimeError, OSError, MemoryError) as e:
+            self.fail(e)
+
+    def argv(self):
+        if self.mode == "sink":
+            properties = ('{ media.class = "Audio/Sink" node.name = "%s" node.description = "%s" '
+                          'node.virtual = true }' % (self.name, self.description))
+        else:
+            properties = "{ stream.capture.sink = true }"
+        return [PW_RECORD, "--raw", "--rate", "48000", "--channels", "2", "--format", "s16",
+                "--latency", "10ms", "-P", properties, "-"]
+
+    def stopping(self):
+        return self.closing or self.session.stop.is_set()
+
+    def fail(self, reason):
+        """End the audio connection; the screen session is not affected."""
+        with self.cond:
+            if self.failed or self.stopping():
+                return
+            self.failed = True
+        log.warning("audio for %s stopped: %s", self.session.transport.peer,
+                    " ".join(str(reason).split()))
+        self.session.stop.set()
+        self.session.shutdown_socket()
+
+    def run(self):
+        try:
+            if self.mode == "sink":  # before there is a speaker that could become the default
+                self.previous = pactl("get-default-sink")
+            with _captures_lock:
+                if self.stopping() or _pactl_deadline is not None:
+                    return
+                # Its own process group: Ctrl+C must not remove the speaker before the
+                # default output has been restored.
+                self.proc = subprocess.Popen(self.argv(), stdin=subprocess.DEVNULL,
+                                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                             start_new_session=True)
+                _captures.add(self.proc)
+            reader = threading.Thread(target=self.read, daemon=True)
+            reader.start()  # at once: the pipe has to drain while the speaker appears
+            self.reader = reader
+            if self.mode == "sink":
+                self.make_default()
+            self.send_loop()
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, MemoryError) as e:
+            self.fail(e)
+
+    def read(self):
+        silence = bytes(AUDIO_CHUNK)
+        try:
+            while len(chunk := self.proc.stdout.read(AUDIO_CHUNK)) == AUDIO_CHUNK:
+                if chunk != silence:  # not sent: the viewer catches up during the gap
+                    with self.cond:
+                        self.queue.append((time.monotonic(), chunk))  # full: drops the oldest
+                        self.cond.notify_all()
+        except (OSError, ValueError) as e:
+            log.debug("audio capture: %s", e)
+        self.fail("pw-record ended")
+        with self.cond:
+            self.ended = True
+            self.cond.notify_all()
+
+    def send_loop(self):
+        while True:
+            with self.cond:
+                self.cond.wait_for(lambda: self.queue or self.ended or self.closing)
+                if self.ended or self.closing:
+                    return
+                captured, chunk = self.queue.popleft()
+            if self.session.stop.is_set():
+                return
+            if time.monotonic() - captured > AUDIO_MAX_AGE:
+                continue  # sending had stalled: old sound would only add delay
+            try:
+                self.session.send(header(T_AUDIO, len(chunk)), chunk)
+            except OSError:  # logged, and the connection shut down, by transmit()
+                self.session.stop.set()
+                return
+
+    def make_default(self):
+        """Wait for the speaker to appear, then make it the default output."""
+        deadline = time.monotonic() + AUDIO_SINK_WAIT
+        while self.name not in sink_names():
+            if self.stopping() or self.proc.poll() is not None:
+                return  # read() reports a process that has ended
+            if time.monotonic() >= deadline:
+                raise RuntimeError("the virtual speaker did not appear")
+            time.sleep(0.05)
+        with self.gate.sink_lock:
+            if self.stopping():
+                return
+            try:  # what to go back to, read right before the change
+                current = pactl("get-default-sink")
+            except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+                if not self.gate.speakers:
+                    raise  # nothing known yet that is recent enough to go back to
+                log.warning("cannot read the default audio output: %s", " ".join(str(e).split()))
+                current = self.previous
+            if current == self.name:  # became the default on its own: says nothing of the user
+                current = self.previous
+            if not current.startswith(SPEAKER_PREFIX):
+                self.gate.base_sink = current
+            elif not self.gate.speakers:
+                self.gate.base_sink = self.previous
+            self.gate.speakers.append(self.name)  # first: a call that times out may still act
+            pactl("set-default-sink", self.name)
+
+    def restore_default(self):
+        """If the default is still this speaker, go back to the newest other one, or else to
+        the output the user had. Any other default is the user's choice and stays."""
+        with self.gate.sink_lock:
+            speakers = self.gate.speakers
+            if self.name not in speakers:
+                return
+            speakers.remove(self.name)
+            try:
+                sinks = sink_names()
+                current = pactl("get-default-sink")  # last, right before a change
+                if current == self.name:
+                    for target in (*reversed(speakers), self.gate.base_sink):
+                        if target in sinks:
+                            pactl("set-default-sink", target)
+                            break
+                # Without the speaker it is the sound system that has chosen, not the user.
+                elif self.name in sinks and not current.startswith(SPEAKER_PREFIX):
+                    self.gate.base_sink = current
+            except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+                log.warning("cannot restore the default audio output: %s",
+                            " ".join(str(e).split()))
+            finally:
+                if not speakers:
+                    self.gate.base_sink = None
+
+    def close(self):
+        """Restore the default output and reap pw-record. The caller has shut the connection
+        down, so that no send is blocked. A second caller waits for the first."""
+        with self.close_lock:
+            if self.closed:
+                return
+            with self.cond:
+                self.closing = True
+                self.cond.notify_all()
+            if self.thread.ident is not None:
+                self.thread.join(AUDIO_JOIN)
+            self.restore_default()  # while the speaker still exists
+            if self.proc:
+                if self.proc.poll() is None:
+                    self.proc.kill()
+                self.proc.wait()
+                with _captures_lock:
+                    _captures.discard(self.proc)
+                if self.reader:
+                    self.reader.join(1.0)
+                if not (self.reader and self.reader.is_alive()):
+                    self.proc.stdout.close()
+            self.closed = True
+
+
+# --------------------------------------------------------------------------
+# Tailscale identity
+# --------------------------------------------------------------------------
+
+# A node as "tailscale whois" reports it; name and login are cleaned for display.
+TailscaleNode = collections.namedtuple("TailscaleNode", "id name login")
+
+
+def in_tailscale_range(ip):
+    try:
+        return ipaddress.ip_address(ip) in TAILSCALE_NETWORK
+    except ValueError:
+        return False
+
+
+def arrival_interface(sock):
+    """Index of the interface an accepted TCP connection came in on, or None.
+
+    The listening socket needs IP_PKTINFO; the kernel then keeps the interface of the
+    handshake and reports it as a control message in IP_PKTOPTIONS."""
+    try:
+        data = sock.getsockopt(socket.IPPROTO_IP, IP_PKTOPTIONS, 256)
+    except OSError:
+        return None
+    head, align = struct.calcsize("@Nii"), struct.calcsize("@N")
+    offset = 0
+    while offset + head <= len(data):
+        length, level, kind = struct.unpack_from("@Nii", data, offset)
+        if length < head or offset + length > len(data):
+            break
+        # struct in_pktinfo: interface index, then two addresses
+        if level == socket.IPPROTO_IP and kind == IP_PKTINFO and length >= head + 12:
+            return struct.unpack_from("@i", data, offset + head)[0]
+        offset += (length + align - 1) // align * align
+    return None
+
+
+def from_tailscale_interface(transport, ip):
+    """Whether this can be a Tailscale connection: right address range and, according to the
+    kernel, received on the Tailscale interface. Only whois makes it a verified one."""
+    index = getattr(transport, "interface", None)
+    if index is None or not in_tailscale_range(ip):
+        return False
+    try:
+        return index == socket.if_nametoindex(TAILSCALE_INTERFACE)
+    except OSError:
+        return False
+
+
+def parse_whois(out, ip):
+    """The TailscaleNode in the output of "tailscale whois --json"; raises ValueError and
+    the like unless it has a stable ID and ip is one of its own addresses."""
+    data = json.loads(out)
+    node = data["Node"]
+    node_id, addresses = node["StableID"], node["Addresses"]
+    if not isinstance(node_id, str) or not node_id:
+        raise ValueError("no stable node ID")
+    if not isinstance(addresses, list) or not all(isinstance(a, str) for a in addresses):
+        raise ValueError("no node addresses")
+    if ipaddress.ip_network(ip) not in [ipaddress.ip_network(a) for a in addresses]:
+        raise ValueError("the address is not one of the node's")
+    profile = data.get("UserProfile")
+    login = profile.get("LoginName") if isinstance(profile, dict) else None
+    name = node.get("ComputedName") or str(node.get("Name") or "").rstrip(".")
+    return TailscaleNode(node_id, clean_text(str(name)) or "unknown device",
+                         clean_text(str(login or ""), 64) or "unknown account")
+
+
+def tailscale_whois(ip, cancel):
+    """The verified node behind ip, or None: on any failure, or once cancel is set."""
+    try:
+        proc = subprocess.Popen([TAILSCALE, "whois", "--json", ip], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except (OSError, ValueError) as e:
+        log.warning("cannot run tailscale whois: %s", e)
+        return None
+    deadline = time.monotonic() + WHOIS_TIMEOUT
+    try:
+        while not cancel.is_set():
+            if time.monotonic() >= deadline:
+                log.warning("tailscale whois %s timed out", ip)
+                return None
+            try:
+                out, _ = proc.communicate(timeout=0.05)
+            except subprocess.TimeoutExpired:
+                continue
+            if proc.returncode != 0:
+                log.warning("tailscale whois %s failed with status %s", ip, proc.returncode)
+                return None
+            try:
+                return parse_whois(out, ip)
+            except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as e:
+                log.warning("tailscale whois %s: unusable answer (%s)", ip, e)
+                return None
+        return None
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            proc.communicate()
+
+
+# --------------------------------------------------------------------------
 # Connection approval
 # --------------------------------------------------------------------------
 
@@ -812,29 +1221,34 @@ def check_directory(directory):
     return st
 
 
+def read_state(path):
+    """The JSON value in a state file that only this user can write; raises otherwise."""
+    directory = os.path.dirname(path)
+    if check_directory(directory).st_mode & 0o022:
+        raise OSError(f"{directory} is writable by group or others")
+    # O_NONBLOCK: opening a FIFO must not hang.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            raise OSError("not a regular file owned by this user")
+        if st.st_mode & 0o022:
+            raise OSError("writable by group or others")
+        with open(fd, "rb", closefd=False) as f:
+            raw = f.read(MAX_STATE_BYTES + 1)
+    finally:
+        os.close(fd)
+    if len(raw) > MAX_STATE_BYTES:
+        raise ValueError("file too large")
+    return json.loads(raw)
+
+
 def load_records(path, key, field):
     """{ID: flag} from a state file that only this user can write, oldest first.
 
     The file holds {key: [{"id": text, field: bool}, ...]}. Anything else counts as empty."""
     try:
-        directory = os.path.dirname(path)
-        if check_directory(directory).st_mode & 0o022:
-            raise OSError(f"{directory} is writable by group or others")
-        # O_NONBLOCK: opening a FIFO must not hang.
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
-                raise OSError("not a regular file owned by this user")
-            if st.st_mode & 0o022:
-                raise OSError("writable by group or others")
-            with open(fd, "rb", closefd=False) as f:
-                raw = f.read(MAX_STATE_BYTES + 1)
-        finally:
-            os.close(fd)
-        if len(raw) > MAX_STATE_BYTES:
-            raise ValueError("file too large")
-        records = json.loads(raw)[key]
+        records = read_state(path)[key]
         if not isinstance(records, list) or not all(
                 isinstance(r, dict) and isinstance(r.get("id"), str)
                 and isinstance(r.get(field), bool) for r in records):
@@ -847,13 +1261,30 @@ def load_records(path, key, field):
         return {}
 
 
-def save_records(path, key, field, values):
+def load_names(path, key):
+    """{ID: name} of the records that have one, for a file that load_records() accepts."""
+    try:
+        return {r["id"]: r["name"] for r in read_state(path)[key]
+                if isinstance(r.get("name"), str)}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return {}  # load_records() reports what is wrong with the file
+
+
+def save_records(path, key, field, values, names=None):
     """Replace a state file with the newest of values ({ID: flag}); see load_records."""
     records = [{"id": g, field: v} for g, v in values.items()][-MAX_TRUSTED:]
+    for r in records if names else ():
+        if r["id"] in names:
+            r["name"] = names[r["id"]]
     text = json.dumps({key: records})
     while records and len(text) > MAX_STATE_BYTES:  # ASCII: one byte per character
         del records[0]
         text = json.dumps({key: records})
+    write_state(path, text)
+
+
+def write_state(path, text):
+    """Replace a state file atomically; only this user can read it."""
     directory = os.path.dirname(path)
     os.makedirs(directory, mode=0o700, exist_ok=True)
     check_directory(directory)
@@ -871,6 +1302,119 @@ def save_records(path, key, field, values):
             os.unlink(tmp)
 
 
+def lock_state(path, operation, timeout=None):
+    """The descriptor of a lock file in the state directory, locked until it is closed.
+
+    BlockingIOError if another process keeps it for too long, OSError if it is unusable."""
+    directory = os.path.dirname(path)
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    check_directory(directory)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            raise OSError(f"{path} is not a regular file owned by this user")
+        os.fchmod(fd, 0o600)
+        deadline = time.monotonic() + (STATE_LOCK_TIMEOUT if timeout is None else timeout)
+        while True:
+            try:
+                fcntl.flock(fd, operation | fcntl.LOCK_NB)
+                return fd
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise BlockingIOError(f"{path} is locked by another process") from None
+                time.sleep(0.02)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+@contextlib.contextmanager
+def state_locked(path):
+    """Holds the lock file exclusively, for reading and replacing a state file."""
+    fd = lock_state(path, fcntl.LOCK_EX)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def server_running(path):
+    """Whether a server holds its lock on path; None if that cannot be found out."""
+    try:
+        os.close(lock_state(path, fcntl.LOCK_EX, timeout=0))
+    except BlockingIOError:
+        return True
+    except OSError:
+        return None
+    return False
+
+
+# --------------------------------------------------------------------------
+# Remembered monitor layout
+# --------------------------------------------------------------------------
+
+def valid_layout(x, y, scale):
+    """Whether these can be a monitor's position and scale. NaN fails every comparison."""
+    low, high = RANGES["scale"]
+    return (all(type(v) is int and abs(v) <= MAX_COORDINATE for v in (x, y))
+            and type(scale) in (int, float) and low <= scale <= high)
+
+
+def load_layouts(path):
+    """{device ID: (x, y, scale)}, oldest first; broken records are left out."""
+    try:
+        records = read_state(path)["layouts"]
+        if not isinstance(records, list):
+            raise ValueError("unexpected format")
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, KeyError, TypeError, RecursionError) as e:
+        log.warning("ignoring %s: %s", path, e)
+        return {}
+    layouts = {}
+    for r in records:
+        if isinstance(r, dict) and isinstance(r.get("id"), str) and r["id"]:
+            x, y, scale = r.get("x"), r.get("y"), r.get("scale")
+            if valid_layout(x, y, scale):
+                layouts[r["id"]] = x, y, float(scale)
+    return layouts
+
+
+def snap_scale(scale):
+    """Hyprland scales are multiples of 1/120, which hyprctl reports with two decimals."""
+    exact = round(scale * 120) / 120
+    return exact if abs(exact - scale) <= 0.005 else scale
+
+
+def logical_size(width, height, scale, transform):
+    if transform % 2:  # turned by 90 or 270 degrees
+        width, height = height, width
+    scale = snap_scale(scale)
+    return round(width / scale), round(height / scale)
+
+
+def fits_layout(x, y, width, height, monitors):
+    """Whether a monitor of this logical size at x, y overlaps none of the enabled monitors
+    (as listed by hyprctl monitors -j) and shares part of an edge with at least one."""
+    touches = False
+    for m in monitors:
+        if m.get("disabled") or m.get("mirrorOf", "none") != "none":
+            continue
+        w, h = logical_size(m["width"], m["height"], m["scale"], m.get("transform", 0))
+        common_x = min(x + width, m["x"] + w) - max(x, m["x"])
+        common_y = min(y + height, m["y"] + h) - max(y, m["y"])
+        if common_x > 0 and common_y > 0:
+            return False
+        if (common_x == 0 and common_y > 0) or (common_y == 0 and common_x > 0):
+            touches = True
+    return touches
+
+
+# --------------------------------------------------------------------------
+# Limits and remembered decisions
+# --------------------------------------------------------------------------
+
 class Gatekeeper:
     """Limits and memory shared by all untrusted connections, and the USB decisions."""
 
@@ -878,10 +1422,23 @@ class Gatekeeper:
         self.lock = threading.Lock()
         self.trusted_file = trusted_file or default_trusted_file()
         self.usb_file = os.path.join(os.path.dirname(self.trusted_file), "usb.json")
+        self.layout_file = os.path.join(os.path.dirname(self.trusted_file), "layouts.json")
+        self.tailscale_file = os.path.join(os.path.dirname(self.trusted_file), "tailscale.json")
+        # Lock files: for changes to tailscale_file, and held by a server as long as it runs.
+        self.tailscale_lock_file = os.path.join(os.path.dirname(self.trusted_file),
+                                                "tailscale.lock")
+        self.server_lock_file = os.path.join(os.path.dirname(self.trusted_file), "server.lock")
+        self.layout_lock = threading.Lock()
+        self.placement_lock = threading.Lock()  # one new monitor at a time
         self.unapproved = collections.Counter()  # IP -> open, not yet approved connections
         self.prompts = collections.Counter()     # IP -> pending prompts
         self.denied = {}                         # IP -> end of cool-down, oldest first
         self.abandoned = {}                      # IP -> last abandoned prompt, oldest first
+        self.audio_lock = threading.Lock()       # screens and their audio connections
+        self.screens = []                        # approved network sessions, oldest first
+        self.sink_lock = threading.Lock()        # the default audio output and the two below
+        self.speakers = []                       # our speakers in use, newest last
+        self.base_sink = None                    # the user's output while there are any
 
     def admit(self, ip):
         with self.lock:
@@ -970,6 +1527,108 @@ class Gatekeeper:
             except OSError as e:
                 log.warning("cannot remember device: %s", e)
 
+    # ---- audio connections belong to a screen session ----
+    def open_screen(self, screen):
+        with self.audio_lock:
+            if not screen.ended() and screen not in self.screens:
+                self.screens.append(screen)
+
+    def close_screen(self, screen):
+        """No audio connection can join it any more; returns the one it had."""
+        with self.audio_lock:
+            if screen in self.screens:
+                self.screens.remove(screen)
+            audio, screen.audio = screen.audio, None
+        return audio
+
+    def pair_audio(self, audio, guid):
+        """(screen session, audio connection it replaces), or (None, None) if no screen
+        session may take this one."""
+        with self.audio_lock:
+            for screen in reversed(self.screens):
+                if guid and screen.instance == guid and screen.takes_audio(audio):
+                    old, screen.audio, audio.screen = screen.audio, audio, screen
+                    return screen, old
+        return None, None
+
+    def unpair_audio(self, audio):
+        with self.audio_lock:
+            if audio.screen and audio.screen.audio is audio:
+                audio.screen.audio = None
+
+    # ---- Tailscale nodes, by stable node ID ----
+    def is_node_trusted(self, node_id, with_input):
+        """Like is_trusted(), for a verified Tailscale node; read from the file every time."""
+        with self.lock:
+            nodes = load_records(self.tailscale_file, "nodes", "input")
+        may_input = nodes.get(node_id)
+        return may_input is not None and (may_input or not with_input)
+
+    def forget_mark(self):
+        """Changes with every forget_nodes(), in any process; None if it cannot be read."""
+        try:
+            with state_locked(self.tailscale_lock_file) as fd:
+                return os.pread(fd, 64, 0)
+        except OSError as e:
+            log.warning("cannot read %s: %s", self.tailscale_lock_file, e)
+            return None
+
+    def remember_node(self, node_id, name, with_input, since=False):
+        """since: forget_mark() from before the approval began; nothing is saved if nodes
+        have been forgotten after that."""
+        try:
+            with state_locked(self.tailscale_lock_file) as fd:
+                if since is not False and os.pread(fd, 64, 0) != since:
+                    log.warning("not remembering %s: saved permissions were removed while it "
+                                "was being approved", name)
+                    return
+                nodes = load_records(self.tailscale_file, "nodes", "input")
+                names = load_names(self.tailscale_file, "nodes")
+                with_input = nodes.pop(node_id, False) or with_input  # never downgrade
+                nodes[node_id], names[node_id] = with_input, name
+                save_records(self.tailscale_file, "nodes", "input", nodes, names)
+        except OSError as e:
+            log.warning("cannot remember Tailscale device: %s", e)
+
+    def nodes(self):
+        """The saved nodes as [{"id", "name", "input"}]."""
+        with self.lock:
+            nodes = load_records(self.tailscale_file, "nodes", "input")
+            names = load_names(self.tailscale_file, "nodes")
+        return [{"id": i, "name": clean_text(names.get(i, "")), "input": may_input}
+                for i, may_input in nodes.items()]
+
+    def forget_nodes(self, ids):
+        """Remove these nodes and return the IDs that were saved; OSError if that fails."""
+        with state_locked(self.tailscale_lock_file) as fd:
+            os.pwrite(fd, os.urandom(16).hex().encode(), 0)  # see forget_mark()
+            nodes = load_records(self.tailscale_file, "nodes", "input")
+            removed = [i for i in nodes if i in ids]
+            if removed:
+                for i in removed:
+                    del nodes[i]
+                save_records(self.tailscale_file, "nodes", "input", nodes,
+                             load_names(self.tailscale_file, "nodes"))
+        return removed
+
+    # ---- monitor positions ----
+    def layout(self, guid):
+        """(x, y, scale) of the device's monitor when it last ended, or None."""
+        with self.layout_lock:
+            return load_layouts(self.layout_file).get(guid)
+
+    def remember_layout(self, guid, x, y, scale):
+        with self.layout_lock:
+            layouts = load_layouts(self.layout_file)
+            layouts.pop(guid, None)
+            layouts[guid] = x, y, scale
+            records = [{"id": g, "x": px, "y": py, "scale": s}
+                       for g, (px, py, s) in layouts.items()][-MAX_LAYOUTS:]
+            try:
+                write_state(self.layout_file, json.dumps({"layouts": records}))
+            except OSError as e:
+                log.warning("cannot remember the monitor position: %s", e)
+
     # ---- USB devices (see usb_aoa.UsbWatcher) ----
     def usb_decision(self, device_id):
         """True: use it as a display, False: never, None: the user has not decided."""
@@ -1053,21 +1712,57 @@ def run_prompt(title, body, actions, cancel, keep_alive=None):
         stop_process(proc)
 
 
-def prompt_user(ip, model, view_only, cancel, keep_alive):
+def notify(title, body):
+    """Show an informational notification without waiting for it. The caller has to clean and
+    escape the body."""
+    try:
+        proc = subprocess.Popen([NOTIFY_SEND, "--app-name=hypr-sidedisplay", "--", title, body],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    except (OSError, ValueError) as e:
+        log.info("cannot run notify-send: %s", e)
+        return
+
+    def reap():
+        try:
+            proc.communicate(timeout=NOTIFY_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+
+    try:
+        threading.Thread(target=reap, daemon=True).start()
+    except (RuntimeError, OSError, MemoryError):
+        reap()
+
+
+def prompt_user(ip, model, view_only, cancel, keep_alive, node=None):
     """Ask on the desktop whether a viewer may connect.
 
     Returns (allowed, reason for refusing), or None if cancel was set while waiting.
-    Anything but an explicit "allow" refuses. keep_alive() is called every PING_INTERVAL."""
+    Anything but an explicit "allow" refuses. keep_alive() is called every PING_INTERVAL.
+    For a verified Tailscale node there is also "Always allow", returned as (True, "always")."""
     name = clean_text(model) or "unknown device"
     wants = "view this screen" + ("" if view_only else " and send keyboard and touch input")
-    body = f"{html.escape(name)} at {html.escape(clean_text(ip, 64))} wants to {wants}."
-    answer = run_prompt("Allow this viewer?", body, {"allow": "Allow", "deny": "Deny"}, cancel,
-                        keep_alive)
+    # The viewer chooses its name, so what is verified is said in the title, and the name gets
+    # a line of its own, in quotes it cannot close.
+    quoted = name.replace("“", '"').replace("”", '"')
+    body = f"A viewer at {html.escape(clean_text(ip, 64))} wants to {wants}."
+    title = "Allow this unverified viewer?"
+    actions = {"allow": "Allow", "deny": "Deny"}
+    if node:
+        title = "Allow verified Tailscale device?"
+        body += (f"\nVerified Tailscale device {html.escape(clean_text(node.name))} of "
+                 f"{html.escape(clean_text(node.login, 64))}.")
+        actions = {"allow": "Allow", "always": "Always allow", "deny": "Deny"}
+    body += f"\nCalls itself: “{html.escape(quoted)}”"
+    answer = run_prompt(title, body, actions, cancel, keep_alive)
     if answer is None:
         return None
     choice, reason = answer
     if choice == "allow":
         return True, ""
+    if choice == "always" and node:
+        return True, "always"
     return False, reason or "denied or dismissed"
 
 
@@ -1079,6 +1774,11 @@ def prompt_user(ip, model, view_only, cancel, keep_alive):
 _h264_failed = set()
 
 _monitor_ids = itertools.count(1)
+_session_ids = itertools.count(1)
+
+
+class SessionEnded(Exception):
+    """The session was closed while its desktop was being set up."""
 
 
 def free_monitor_index():
@@ -1094,6 +1794,16 @@ def free_monitor_index():
 class Session:
     def __init__(self, transport, args, gate):
         self.transport, self.args, self.gate = transport, args, gate
+        self.own_args = False  # args becomes this session's copy once the model is known
+        self.number = next(_session_ids)  # names the session on the control socket
+        self.connected_at = time.monotonic()
+        self.model = ""
+        self.codec = None       # of the capture helper in use
+        self.last_fps = None
+        self.last_rtt = None    # milliseconds
+        self.leaving = False    # disconnect() was called
+        # Held while input is applied, and by disconnect() to set leaving.
+        self.input_lock = threading.Lock()
         # Only a transport that says so is trusted (USB: plugged in by hand).
         self.trusted = getattr(transport, "trusted", False) is True
         self.ip = getattr(transport, "ip", transport.peer)
@@ -1102,6 +1812,13 @@ class Session:
         self.approved = False   # resources may exist and input is applied
         self.input_from = 0     # input that arrived before this stream position is stale
         self.identity = None    # (instance, model) the approval is bound to
+        self.via_tailscale = False  # came in over Tailscale: to be verified with whois
+        self.node = None        # TailscaleNode, once whois has verified it
+        self.verifying = False  # whois has not answered yet; guarded by input_lock
+        self.forgets = []       # from "forget-tailscale" meanwhile: which nodes it meant
+        self.forget_mark = None  # see Gatekeeper.forget_mark()
+        self.applied_scale = None  # of the monitor, as Hyprland took a configured one
+        self.offer = None       # the viewer's latest stream wishes, see stream_settings()
         self.wanted = None      # latest stream parameters
         self.early_state = {}   # header type -> latest rotation / pause-play before approval
         self.identified = False
@@ -1130,6 +1847,12 @@ class Session:
         self.monitor_name = self.touch_name = self.pen_name = self.keyboard_name = None
         self.output = None      # name of the output that still has to be removed
         self.monitor_lock = threading.Lock()
+        self.monitor_retired = False  # remove_monitor() ran; guarded by monitor_lock
+        self.created = threading.Event()  # no monitor is being created
+        self.created.set()
+        self.restored = None    # (x, y) of the monitor, if its position came from the record
+        self.moved_by_hand = False
+        self.device_lock = threading.Lock()  # who owns the input devices and the watcher
         # Only the stream thread creates, replaces and closes the capturer (and close()).
         # Others change stream_params under this lock and interrupt the grab in progress.
         self.capture_lock = threading.Lock()
@@ -1144,6 +1867,10 @@ class Session:
         self.ack_timeouts = 0
         self.pong_seen = False
         self.instance = ""
+        self.audio_only = False  # an audio connection: it never gets a screen or input
+        self.stream = None       # its AudioStream, once a screen session has taken it
+        self.screen = None       # that screen session
+        self.audio = None        # of a screen session: its audio connection
         self.thread = None      # runs run(), set by whoever starts it
         self.reader_idle = threading.Event()  # nothing is inside transport.recv_exact()
         self.reader_idle.set()
@@ -1180,6 +1907,8 @@ class Session:
 
     def send_disconnect(self, reason=0):
         """Best effort: skipped rather than waiting for a peer that does not read."""
+        if self.audio_only:
+            return  # the viewer expects nothing but AUDIO there
         h = header(T_DISCONNECT)
         struct.pack_into("<I", h, 8, reason)
         if not self.send_lock.acquire(timeout=DISCONNECT_TIMEOUT):
@@ -1275,21 +2004,16 @@ class Session:
 
     def handle(self, htype, hdr, payload, start=0):
         """start: stream position of this message, see input_from."""
-        if htype in INPUT_TYPES and (not self.approved or start < self.input_from):
-            return
-        if htype == T_IDENTIFICATION:
+        if self.audio_only and htype != T_DISCONNECT:
+            return  # an audio connection has no say about the screen or input
+        if htype in INPUT_TYPES:
+            with self.input_lock:
+                if self.approved and start >= self.input_from and not self.leaving:
+                    self.on_input(htype, hdr)
+        elif htype == T_IDENTIFICATION:
             self.on_identification(hdr, payload)
         elif htype == T_FRAMEBUFFER_ACK:
             self.on_ack()
-        elif htype == T_INPUT_TOUCH:
-            self.on_touch(hdr)
-        elif htype == T_INPUT_PEN:
-            self.on_pen(hdr)
-        elif htype == T_INPUT_KEYBOARD:
-            code, uchar, flags = struct.unpack_from("<iii", hdr, 8)
-            log.debug("key code %d unicode %d flags %#x", code, uchar, flags)
-            if self.keyboard:
-                self.keyboard.key(code, flags, uchar)
         elif htype in (T_ROTATION, T_EVT_DISPLAY_SETTINGS):
             self.on_viewer_state(htype, struct.unpack_from("<i", hdr, 8)[0])
         elif htype == T_DISCONNECT:
@@ -1304,10 +2028,22 @@ class Session:
         elif htype == T_PING:
             if struct.unpack_from("<I", hdr, 12)[0] == PING_ECHO_REPLY:
                 self.pong_seen = True
-        elif htype == T_INPUT_MOUSE:
-            log.debug("mouse packet ignored: %s", hdr[8:28].hex())
         else:
             log.debug("unhandled header type %d", htype)
+
+    def on_input(self, htype, hdr):
+        """The caller holds input_lock."""
+        if htype == T_INPUT_TOUCH:
+            self.on_touch(hdr)
+        elif htype == T_INPUT_PEN:
+            self.on_pen(hdr)
+        elif htype == T_INPUT_KEYBOARD:
+            code, uchar, flags = struct.unpack_from("<iii", hdr, 8)
+            log.debug("key code %d unicode %d flags %#x", code, uchar, flags)
+            if self.keyboard:
+                self.keyboard.key(code, flags, uchar)
+        else:
+            log.debug("mouse packet ignored: %s", hdr[8:28].hex())
 
     def on_viewer_state(self, htype, value):
         """Rotation and pause/play describe the viewer and are not input: before approval
@@ -1326,17 +2062,21 @@ class Session:
         if htype == T_ROTATION:
             log.info("viewer rotation: %d", value)
             if self.monitor and value - 1 != self.monitor.transform:
-                with self.capture_lock:  # no new capturer while the monitor changes
-                    self.generation += 1
-                    if self.capturer:
-                        self.capturer.interrupt()  # its frame size is fixed when it starts
-                    self.monitor.set_transform(value - 1)
+                with self.placing() as placed:
+                    self.refit_position(self.monitor.width, self.monitor.height, value - 1,
+                                        placed)
+                    with self.capture_lock:  # no new capturer while the monitor changes
+                        self.generation += 1
+                        if self.capturer:
+                            self.capturer.interrupt()  # its frame size is fixed when it starts
+                        self.monitor.set_transform(value - 1)
         else:
             log.info("viewer stream state: %s", "pause" if value == STREAM_PAUSE else "play")
             if value == STREAM_PAUSE:
                 self.playing.clear()
-                if self.pen:
-                    self.pen.release()
+                pen = self.pen  # disconnect() may remove it meanwhile
+                if pen:
+                    pen.release()
             else:
                 self.request_full_frame(stale=True)
                 with self.flow:
@@ -1358,6 +2098,11 @@ class Session:
             # identification; wait for the latter.
             log.debug("identification without payload ignored")
             return
+        # Before the length check: the audio identification may be shorter. A connection that
+        # has asked for a screen stays one, and there is no audio over USB.
+        if client_type == CLIENT_AUDIO and hasattr(self.transport, "ip") and self.offer is None:
+            self.on_audio_identification(utf16_field(payload[:78]))
+            return
         if self.guarded:
             if len(payload) < IDENT_PAYLOAD_SIZE:
                 log.debug("short identification ignored")
@@ -1374,7 +2119,7 @@ class Session:
                  clean_text(instance), width, height, count, quality, subsampling, fps,
                  preferred_comp)
         if client_type != 0:  # does not stop the identification deadline
-            log.warning("client type %d (audio?) is not supported", client_type)
+            log.warning("client type %d is not supported", client_type)
             return
         if not (0 < width <= 8192 and 0 < height <= 8192):
             raise ConnectionError(f"invalid resolution {width}x{height}")
@@ -1382,6 +2127,121 @@ class Session:
         if self.ident_timer:
             self.ident_timer.cancel()
 
+        if not self.own_args:  # once: the prompt and the devices must agree on view-only
+            self.args, self.own_args = session_args(self.args, model), True
+            self.model = model
+            if not self.trusted:
+                # Restricting needs no proof: the address range is enough.
+                if in_tailscale_range(self.ip):
+                    section = getattr(self.args, "tailscale_section", {})
+                    self.args.view_only = self.args.view_only or section.get("view_only", False)
+                self.via_tailscale = (getattr(self.args, "tailscale", "ask") != "off"
+                                      and from_tailscale_interface(self.transport, self.ip))
+
+        with self.state_lock:
+            if self.closed or self.leaving:
+                return  # nothing may be created after teardown
+            self.offer = width, height, quality, subsampling, fps, preferred_comp
+            self.wanted = self.stream_settings()
+            a = self.args
+            if self.approved:
+                self.configure(self.wanted)
+            elif self.approval_thread is None and not self.stop.is_set():
+                if self.via_tailscale:
+                    log.info("checking the Tailscale identity of %s", self.transport.peer)
+                    with self.input_lock:
+                        self.verifying = True
+                    self.start_approval(self.check_tailscale, model)
+                # In Tailscale's address range a device ID never lets anyone in.
+                elif not self.guarded or (a.approval == "remember"
+                        and not in_tailscale_range(self.ip)
+                        and self.gate.is_trusted(instance, with_input=not a.view_only)):
+                    self.activate()
+                else:
+                    self.request_approval(model)
+
+    # ---- audio ----
+    def on_audio_identification(self, guid):
+        """This is an audio connection. It never asks: it is taken only by an approved screen
+        session of the same device."""
+        log.info("audio connection from %s", self.transport.peer)
+        self.audio_only = self.identified = True
+        if self.ident_timer:
+            self.ident_timer.cancel()
+        self.via_tailscale = (getattr(self.args, "tailscale", "ask") != "off"
+                              and from_tailscale_interface(self.transport, self.ip))
+        with self.state_lock:
+            if self.ended():
+                return
+            if self.via_tailscale:
+                self.start_approval(self.check_audio, guid)
+            else:
+                self.join_screen(guid)
+
+    def check_audio(self, guid):
+        """In the approval thread: verify the node behind an audio connection."""
+        try:
+            node = tailscale_whois(self.ip, self.stop)
+            with self.state_lock:
+                if not self.ended():
+                    self.node = node
+                    self.join_screen(guid)
+        except Exception as e:  # noqa: BLE001
+            if not self.stop.is_set():
+                log.error("cannot start audio for %s: %s", self.transport.peer, e)
+            self.stop.set()
+            self.shutdown_socket()
+
+    def join_screen(self, guid):
+        """Start the audio if a screen session takes this connection, else close it without
+        a word. The caller holds state_lock."""
+        screen, old = self.gate.pair_audio(self, guid)
+        if screen is None:
+            log.info("no approved screen session takes audio from %s, closing",
+                     self.transport.peer)
+            self.stop.set()
+            self.shutdown_socket()
+            return
+        if old:
+            old.stop_audio()  # first: it restores the default output the new one reads
+        self.release_slot()
+        tune = getattr(self.transport, "tune_for_audio", None)
+        if tune:
+            try:
+                tune()
+            except OSError as e:
+                log.debug("cannot tune the audio connection: %s", e)
+        self.stream = AudioStream(self, screen.args.audio, screen.model)
+        self.stream.start()
+        log.info("audio (%s) to %s", screen.args.audio, self.transport.peer)
+
+    def takes_audio(self, audio):
+        """Whether this screen session may have that audio connection."""
+        if not (self.ip == audio.ip and self.approved and self.monitor and not self.monitor_retired
+                and not self.ended() and not audio.ended() and self.args.audio != "off"):
+            return False
+        if self.via_tailscale or audio.via_tailscale:  # then both have to be that very node
+            return bool(self.node and audio.node and self.node.id == audio.node.id)
+        return True
+
+    def stop_audio(self):
+        """End this audio connection; returns after its speaker is gone."""
+        self.stop.set()
+        self.shutdown_socket()
+        stream = self.stream
+        if stream:
+            stream.close()
+
+    def drop_audio(self):
+        """Of a screen session: take no more audio, and end what there is without waiting."""
+        audio = self.gate.close_screen(self)
+        if audio:
+            audio.stop.set()
+            audio.shutdown_socket()
+
+    def stream_settings(self):
+        """Stream parameters from the viewer's wishes and this session's settings."""
+        width, height, quality, subsampling, fps, preferred_comp = self.offer
         a = self.args
         quality = a.quality or (quality if 1 <= quality <= 100 else 70)
         subsampling = a.subsampling if a.subsampling is not None else (
@@ -1389,24 +2249,14 @@ class Session:
         fps = a.fps or (fps if 1 <= fps <= 240 else 60)
         codec = a.codec
         if codec == "auto":
-            wants_h264 = preferred_comp in (4, 5)  # H.264 or "choose best"
-            codec = "h264" if wants_h264 and instance not in _h264_failed else "mjpeg"
+            # H.264 or "choose best"; over Tailscale also if no codec is set anywhere, as
+            # MJPEG can take far more than a remote link carries.
+            wants_h264 = preferred_comp in (4, 5) or (
+                self.node is not None and "codec" not in getattr(a, "given", ()))
+            codec = "h264" if wants_h264 and self.instance not in _h264_failed else "mjpeg"
         # The viewer shears JPEGs of odd width, and a rotation turns the height into the width.
         width, height = max(2, width & ~1), max(2, height & ~1)
-        params = (width, height, quality, subsampling, fps, codec)
-
-        with self.state_lock:
-            if self.closed:
-                return  # nothing may be created after teardown
-            self.wanted = params
-            if self.approved:
-                self.configure(params)
-            elif self.approval_thread is None and not self.stop.is_set():
-                if not self.guarded or (a.approval == "remember" and self.gate.is_trusted(
-                        instance, with_input=not a.view_only)):
-                    self.activate()
-                else:
-                    self.request_approval(model)
+        return width, height, quality, subsampling, fps, codec
 
     # ---- approval ----
     def request_approval(self, model):
@@ -1415,19 +2265,71 @@ class Session:
             self.reject(refusal)
             return
         log.info("waiting for approval of %s", self.transport.peer)
+        if not self.start_approval(self.await_approval, model):
+            self.gate.cancel_prompt(self.ip)
+
+    def start_approval(self, target, model):
         try:
-            thread = threading.Thread(target=self.await_approval, args=(model,), daemon=True)
+            thread = threading.Thread(target=target, args=(model,), daemon=True)
             thread.start()
         except (RuntimeError, OSError, MemoryError) as e:
-            self.gate.cancel_prompt(self.ip)
             self.reject(f"cannot show a prompt: {e}")
-            return
+            return False
         self.approval_thread = thread
+        return True
+
+    def check_tailscale(self, model):
+        """In the approval thread: verify the node, then let a saved one in or ask."""
+        try:
+            self.forget_mark = self.gate.forget_mark()  # before the approval begins
+            node = tailscale_whois(self.ip, self.stop)
+            with self.state_lock:
+                with self.input_lock:  # disconnect() comes wholly before or after this
+                    if self.ended():
+                        return
+                    # Set before the saved permissions are read: "forget-tailscale" removes
+                    # them and then looks for sessions of the node.
+                    self.node = node
+                    self.verifying = False
+                    forgotten = node is not None and any(meant(node) for meant in self.forgets)
+                if forgotten:
+                    self.disconnect()
+                    return
+                if node:
+                    self.args = tailscale_args(self.args)
+                    self.wanted = self.stream_settings()
+                else:
+                    log.warning("%s is not verified as a Tailscale device; treating it as an "
+                                "ordinary network connection", self.transport.peer)
+                passes = not self.guarded or (node is not None and self.gate.is_node_trusted(
+                    node.id, with_input=not self.args.view_only))
+                if passes:
+                    self.activate(prompted=True)
+                    if node and self.approved:
+                        log.info("Tailscale device %s (%s) connected without asking",
+                                 node.name, node.login)
+                        notify("Viewer connected", html.escape(
+                            f"Tailscale device {node.name} of {node.login} connected without "
+                            "asking."))
+            if passes:
+                return
+            refusal = self.gate.begin_prompt(self.ip)
+            if refusal:
+                self.reject(refusal)
+                return
+            log.info("waiting for approval of %s", self.transport.peer)
+            self.await_approval(model)
+        except Exception as e:  # noqa: BLE001
+            if not self.stop.is_set():
+                log.error("cannot start session with %s: %s", self.transport.peer, e)
+            self.stop.set()
+            self.shutdown_socket()
 
     def await_approval(self, model):
         answer = None
         try:
-            answer = prompt_user(self.ip, model, self.args.view_only, self.stop, self.keep_alive)
+            answer = prompt_user(self.ip, model, self.args.view_only, self.stop, self.keep_alive,
+                                 node=self.node)
         except Exception as e:  # noqa: BLE001
             answer = False, f"prompt failed: {e}"
         finally:
@@ -1440,11 +2342,17 @@ class Session:
             return
         try:
             with self.state_lock:
-                if self.closed or self.stop.is_set():
-                    return
-                log.info("%s approved", self.transport.peer)
-                if self.args.approval == "remember":
-                    self.gate.remember(self.instance, with_input=not self.args.view_only)
+                with self.input_lock:  # disconnect() comes wholly before or after this
+                    if self.ended():
+                        return
+                    log.info("%s approved", self.transport.peer)
+                    if self.node:  # over Tailscale a plain "Allow" is for once
+                        if reason == "always":
+                            self.gate.remember_node(self.node.id, self.node.name,
+                                                    with_input=not self.args.view_only,
+                                                    since=self.forget_mark)
+                    elif self.args.approval == "remember" and not in_tailscale_range(self.ip):
+                        self.gate.remember(self.instance, with_input=not self.args.view_only)
                 self.activate(prompted=True)
         except Exception as e:  # noqa: BLE001
             if not self.stop.is_set():
@@ -1459,7 +2367,10 @@ class Session:
         if prompted and hasattr(self.transport, "arrived"):
             # Drop whatever was sent while the prompt was open, even if it is still queued.
             self.input_from = self.transport.arrived()
-        self.approved = True
+        with self.input_lock:
+            self.approved = not self.leaving
+        if self.approved and hasattr(self.transport, "ip"):
+            self.gate.open_screen(self)
 
     def reject(self, reason):
         log.warning("rejected %s: %s", self.transport.peer, reason)
@@ -1480,60 +2391,223 @@ class Session:
         if counted:
             self.gate.release(self.ip)
 
+    def remembers_layout(self):
+        return bool(self.instance) and not getattr(self.args, "no_remember_layout", False)
+
+    def placement(self, width, height, transform, may_move):
+        """Position and scale of a new monitor: as set, else as this device had them.
+
+        may_move: whether no other session is creating a monitor, so that the saved position
+        can be checked against the others."""
+        self.restored, self.moved_by_hand = None, False
+        a = self.args
+        position, scale = a.position, a.scale
+        if not self.remembers_layout():
+            return position, scale
+        try:
+            saved = self.gate.layout(self.instance)
+            if saved is None:
+                return position, scale
+            x, y, saved_scale = saved
+            given = getattr(a, "given", ())
+            if "scale" not in given:
+                scale = snap_scale(saved_scale)
+            if "position" not in given and may_move:
+                monitors = json.loads(hypr("monitors", "-j", check=False))
+                size = logical_size(width, height, scale, transform)
+                if fits_layout(x, y, *size, monitors):
+                    position = f"{x}x{y}"
+                    self.restored = x, y
+        except Exception as e:  # noqa: BLE001 - never worth losing the session over
+            log.warning("cannot restore the monitor position: %s", " ".join(str(e).split()))
+        return position, scale
+
+    @contextlib.contextmanager
+    def placing(self, needed=True):
+        """Holds the placement lock around a monitor change. Yields False if another session
+        did not give it up in time."""
+        locked = needed and self.gate.placement_lock.acquire(timeout=PLACEMENT_WAIT)
+        try:
+            yield locked or not needed
+        finally:
+            if locked:
+                self.gate.placement_lock.release()
+
+    def refit_position(self, width, height, transform, placed):
+        """Before a new monitor rule: a restored position that no longer fits the new size
+        gives way to the default, and a monitor moved by hand stays where it is.
+
+        placed: whether the placement lock is held; without it no restored position is kept."""
+        if self.restored is None:
+            return
+        try:
+            monitors = json.loads(hypr("monitors", "-j", check=False, timeout=LAYOUT_TIMEOUT))
+            own = next(m for m in monitors if m["name"] == self.monitor_name)
+            x, y = own["x"], own["y"]
+            if (x, y) != self.restored:
+                self.restored, self.moved_by_hand = (x, y), True
+                self.monitor.position = f"{x}x{y}"
+            elif not self.moved_by_hand:
+                others = [m for m in monitors if m is not own]
+                size = logical_size(width, height, self.monitor.scale, transform)
+                if not (placed and fits_layout(x, y, *size, others)):
+                    self.restored, self.monitor.position = None, self.args.position
+        except Exception as e:  # noqa: BLE001 - never worth losing the session over
+            log.warning("cannot check the monitor position: %s", " ".join(str(e).split()))
+            m = self.monitor
+            changed = (width, height, transform) != (m.width, m.height, m.transform)
+            if not self.moved_by_hand and (changed or not placed):  # it may no longer fit
+                self.restored, m.position = None, self.args.position
+
+    def note_scale(self):
+        """After a monitor rule with a configured scale: Hyprland may have taken a nearby
+        one, which must not pass for a change by the user (see scale_to_save)."""
+        self.applied_scale = None
+        if "scale" not in getattr(self.args, "given", ()) or not self.remembers_layout():
+            return
+        try:
+            for m in json.loads(hypr("monitors", "-j", check=False, timeout=LAYOUT_TIMEOUT)):
+                if m["name"] == self.monitor_name:
+                    self.applied_scale = float(m["scale"])
+        except Exception as e:  # noqa: BLE001 - never worth losing the session over
+            log.debug("cannot read the scale of the monitor: %s", e)
+
+    def scale_to_save(self, scale):
+        """A configured scale is not remembered, only one the user changed to: otherwise the
+        saved one stays, or the default where there is none."""
+        if "scale" not in getattr(self.args, "given", ()):
+            return scale
+        ours = snap_scale(self.monitor.scale), self.applied_scale
+        # Without the applied one there is no telling whether the user changed anything.
+        if self.applied_scale is not None and all(abs(scale - s) > 0.01 for s in ours):
+            return scale
+        saved = self.gate.layout(self.instance)
+        return saved[2] if saved else 1.0
+
+    def read_layout(self, name):
+        """(x, y, scale) of the monitor that is about to be removed, or None."""
+        if not (self.approved and self.monitor and self.remembers_layout()):
+            return None
+        try:
+            for m in json.loads(hypr("monitors", "-j", check=False, timeout=LAYOUT_TIMEOUT)):
+                if m["name"] == name:
+                    layout = m["x"], m["y"], m["scale"]
+                    if not valid_layout(*layout):
+                        raise ValueError(f"unusable position or scale {layout}")
+                    return layout
+        except Exception as e:  # noqa: BLE001 - the monitor has to be removed in any case
+            log.warning("cannot read the position of %s: %s", name, " ".join(str(e).split()))
+        return None
+
+    def ended(self):
+        """Whether nothing may be set up any more: closed, or about to be."""
+        return self.closed or self.leaving or self.stop.is_set()
+
+    def check_open(self):
+        if self.ended():
+            raise SessionEnded
+
+    def keep(self, attribute, resource):
+        """Store a new input device or watcher where remove_devices() finds it. If the session
+        has ended in the meantime, close it instead and raise SessionEnded."""
+        with self.device_lock:
+            if not self.ended():
+                setattr(self, attribute, resource)
+                return
+        resource.close()
+        raise SessionEnded
+
     def create_desktop(self, width, height, fps):
-        """The virtual monitor and its input devices; all of them or none."""
+        """The virtual monitor and its input devices; all of them or none.
+
+        False if the session was closed meanwhile: close() may have given up waiting for this,
+        so whatever was created is removed here."""
         a = self.args
         n = free_monitor_index()
         self.monitor_name = f"SIDEDISPLAY-{n}"
         self.touch_name = f"sidedisplay-touch-{n}"
         self.pen_name = f"sidedisplay-pen-{n}"
         self.keyboard_name = f"sidedisplay-keyboard-{n}"
-        self.output = self.monitor_name
+        transform = self.early_state.get(T_ROTATION, 1) - 1  # a rotation before approval
+        # Held from the look at the other monitors until this one exists: two sessions must
+        # not take the same place.
+        placing = self.gate.placement_lock.acquire(timeout=PLACEMENT_WAIT)
         try:
-            self.monitor = VirtualMonitor(self.monitor_name, width, height, fps,
-                                          a.position, a.scale)
-        except BaseException:
-            self.output = None  # it cleans up after itself
-            raise
+            position, scale = self.placement(width, height, transform, placing)
+            with self.monitor_lock:  # either remove_monitor() sees this, or nothing is made
+                if self.monitor_retired or self.ended():
+                    return False
+                self.output = self.monitor_name
+                self.created.clear()
+            try:
+                self.monitor = VirtualMonitor(self.monitor_name, width, height, fps,
+                                              position, scale, transform)
+            except BaseException:
+                self.output = None  # it cleans up after itself
+                raise
+            finally:
+                self.created.set()
+        finally:
+            if placing:
+                self.gate.placement_lock.release()
         try:
+            with self.monitor_lock:
+                # A removal that ran while the monitor was being created may have missed it.
+                missed, self.output = self.output is None, self.monitor_name
+            if missed:
+                raise SessionEnded
+            self.check_open()
+            self.note_scale()
             if not a.view_only:
-                self.touch = TouchScreen(self.touch_name)
-                self.keyboard = Keyboard(self.keyboard_name)
+                self.keep("touch",TouchScreen(self.touch_name))
+                self.keep("keyboard", Keyboard(self.keyboard_name))
                 if a.pen == "tablet":
-                    self.pen = Pen(self.pen_name, width, height)
+                    self.keep("pen", Pen(self.pen_name, width, height))
                 time.sleep(INPUT_SETTLE)  # let Hyprland pick up the new input devices
+                self.check_open()
                 self.monitor.bind_device(self.touch_name)
+                self.check_open()
                 if self.pen:
                     self.monitor.bind_device(self.pen_name)
                 names = [self.touch_name] + ([self.pen_name] if self.pen else [])
                 watcher = ReloadWatcher(self.monitor, names, self.stop)
                 watcher.start()
-                self.watcher = watcher
+                self.keep("watcher", watcher)
             # Before the stream starts, so that an early pause holds back the first frame.
+            self.check_open()
             for htype, value in self.early_state.items():
                 self.apply_viewer_state(htype, value)
             self.early_state.clear()
-        except BaseException:
+            self.check_open()
+        except BaseException as e:
             self.remove_devices()
             self.remove_monitor()
             self.monitor = None
+            if isinstance(e, SessionEnded):
+                return False
             raise
+        return True
 
     def configure(self, params):
         """Create or update monitor, input devices and stream parameters."""
         width, height, quality, subsampling, fps, codec = params
-        if self.monitor is None:
-            self.create_desktop(width, height, fps)
+        if self.monitor is None and not self.create_desktop(width, height, fps):
+            return
         if params != self.stream_params:
-            with self.capture_lock:  # no new capturer while the monitor changes
-                if self.capturer:
-                    self.capturer.interrupt()  # before the change can make it fail
+            with self.placing(bool(self.stream_params)) as placed:
                 if self.stream_params:
-                    self.monitor.width, self.monitor.height = width, height
-                    self.monitor.fps = fps
-                    self.monitor.apply()
-                self.stream_params = params
-                self.generation += 1
+                    self.refit_position(width, height, self.monitor.transform, placed)
+                with self.capture_lock:  # no new capturer while the monitor changes
+                    if self.capturer:
+                        self.capturer.interrupt()  # before the change can make it fail
+                    if self.stream_params:
+                        self.monitor.width, self.monitor.height = width, height
+                        self.monitor.fps = fps
+                        self.monitor.apply()
+                    self.stream_params = params
+                    self.generation += 1
+                if self.threads:  # a new rule for a new size
+                    self.note_scale()
             with self.flow:
                 self.forget_frames()
                 self.next_probe = 0.0
@@ -1665,6 +2739,7 @@ class Session:
                             cap = self.capturer = Capturer(self.monitor_name, quality,
                                                            subsampling, codec,
                                                            self.args.jpeg_parts)
+                        self.codec = cap.codec
                         h264 = cap.codec == "h264"
                         full = (probe or self.need_full.is_set()
                                 or (self.args.full_frames and not h264))
@@ -1733,6 +2808,8 @@ class Session:
                         rtts, self.rtts = self.rtts, []
                         n_timeouts, self.ack_timeouts = self.ack_timeouts, 0
                     rtt = sum(rtts) / len(rtts) * 1000 if rtts else 0
+                    self.last_fps = n_frames / (now - t_stat)
+                    self.last_rtt = rtt if rtts else None
                     log.info("stream: %.1f fps, %.0f KB/frame, %.1f Mbit/s, ack rtt %.0f ms, "
                              "%d ack timeouts", n_frames / (now - t_stat),
                              n_bytes / max(n_frames, 1) / 1024,
@@ -1837,11 +2914,12 @@ class Session:
         self.transport.shutdown()
 
     def remove_devices(self):
-        watcher, self.watcher = self.watcher, None
+        with self.device_lock:
+            watcher, self.watcher = self.watcher, None
+            touch, pen, keyboard = self.touch, self.pen, self.keyboard
+            self.touch = self.pen = self.keyboard = None
         if watcher:
             watcher.close()  # before the devices it binds are gone
-        touch, pen, keyboard = self.touch, self.pen, self.keyboard
-        self.touch = self.pen = self.keyboard = None
         for obj in (touch, pen, keyboard):
             if obj:
                 try:
@@ -1850,11 +2928,79 @@ class Session:
                     log.debug("cleanup: %s", e)
 
     def remove_monitor(self):
-        """Safe to call more than once; returns after the output is gone."""
+        """Safe to call more than once; returns after the output is gone.
+
+        No monitor is created afterwards. One that is being created is waited for, but not
+        for ever: create_desktop() removes what appears later than that."""
+        with self.monitor_lock:
+            self.monitor_retired = True
+        self.created.wait(CREATE_WAIT)  # not under the lock
         with self.monitor_lock:
             name, self.output = self.output, None
             if name:
+                layout = self.read_layout(name)
                 remove_output(name)
+                if layout:  # under the lock: shutdown waits for it here
+                    x, y, scale = layout
+                    self.gate.remember_layout(self.instance, x, y, self.scale_to_save(scale))
+
+    # ---- control socket ----
+    def status(self):
+        """What "status" shows, or None for a connection that is not a viewer (any more)."""
+        params = self.stream_params or self.wanted
+        if not params or self.closed or self.leaving or self.stop.is_set():
+            return None
+        width, height, _, _, _, codec = params
+        monitor = self.monitor
+        if monitor and monitor.transform % 2:
+            width, height = height, width
+        if not self.approved:
+            state = "approval"
+        else:
+            state = "streaming" if self.playing.is_set() else "paused"
+        node = self.node
+        found = {"id": self.number,
+                 "monitor": self.monitor_name if monitor else None,
+                 "model": clean_text(self.model),
+                 "link": "ip" if hasattr(self.transport, "ip") else "usb",
+                 "state": state,
+                 "width": width, "height": height,
+                 "codec": "h264" if (self.codec or codec) == "h264" else "mjpeg",
+                 "fps": None if self.last_fps is None else round(self.last_fps, 1),
+                 "rtt_ms": None if self.last_rtt is None else round(self.last_rtt),
+                 "seconds": int(time.monotonic() - self.connected_at),
+                 "view_only": bool(self.args.view_only)}
+        if node:
+            found.update(link="tailscale", tailscale=node.name)
+        audio = self.audio
+        stream = audio.stream if audio and not audio.stop.is_set() else None
+        found["audio"] = stream.mode if stream else "off"
+        return found
+
+    def disconnect(self):
+        """End the session for the user, without making the caller wait for it. No input is
+        applied and no approval takes effect after this returns. False if a key is still being
+        written, which nothing can stop."""
+        stopped = True
+        with self.input_lock:
+            threading.Thread(target=self.end, daemon=True).start()  # if it fails, no change
+            self.leaving = True  # status leaves it out from now on
+            with self.device_lock:
+                if self.keyboard:
+                    stopped = self.keyboard.cancel()  # what is still queued
+        self.drop_audio()
+        return stopped
+
+    def end(self):
+        log.info("disconnecting %s on request", self.transport.peer)
+        with self.input_lock:
+            pass  # disconnect() has marked the session
+        self.remove_devices()  # first: lifts what is down, however long the rest takes
+        if not self.stop.is_set():
+            self.send_disconnect()
+        self.stop.set()
+        self.shutdown_socket()
+        self.close()
 
     def close(self):
         with self.flow:
@@ -1862,6 +3008,7 @@ class Session:
                 return
             self.closed = True
         self.stop.set()
+        self.drop_audio()
         watcher = self.watcher
         if watcher:
             watcher.stop.set()
@@ -1887,6 +3034,9 @@ class Session:
             for thread in self.threads:
                 if thread is not threading.current_thread():
                     thread.join(max(0.0, deadline - time.monotonic()))
+            if self.stream:  # an audio connection
+                self.stream.close()
+                self.gate.unpair_audio(self)
             self.discard_capturer()  # normally done by the stream thread already
             self.remove_devices()
             self.remove_monitor()
@@ -1972,19 +3122,387 @@ def discovery_loop(hostname, port, stop):
     s.close()
 
 
-def parse_args(argv=None):
-    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+# --------------------------------------------------------------------------
+# Control socket: "status", "disconnect" and "forget-tailscale"
+# --------------------------------------------------------------------------
+
+def control_socket_path():
+    """None outside of a session."""
+    runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+    return os.path.join(runtime, CONTROL_SOCKET) if os.path.isabs(runtime) else None
+
+
+def peer_uid(sock):
+    credentials = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+    return struct.unpack("3i", credentials)[1]
+
+
+class ControlServer:
+    """Answers one JSON request per connection with one JSON object, for this user only."""
+
+    def __init__(self, sessions, gate=None):
+        self.sessions = sessions  # returns the current sessions
+        self.gate = gate or Gatekeeper()
+        self.path = control_socket_path()
+        self.sock = None
+        self.identity = None      # (device, inode) of the socket file this server made
+        self.running = None       # descriptor of the lock that shows this server is running
+        self.stop = threading.Event()
+        self.slots = threading.BoundedSemaphore(CONTROL_CLIENTS)
+        self.thread = threading.Thread(target=self.run, daemon=True)
+
+    def start(self):
+        """Without the socket the server works as well, so problems are only warnings."""
+        try:
+            if not self.path:
+                raise OSError("XDG_RUNTIME_DIR is not set")
+            self.listen()
+            self.thread.start()
+        except (OSError, RuntimeError, MemoryError) as e:
+            log.warning("status and disconnect are not available: %s", e)
+            self.close()
+        try:  # with or without the socket, for "forget-tailscale" without one
+            self.running = lock_state(self.gate.server_lock_file, fcntl.LOCK_SH)
+        except OSError as e:
+            log.warning("forget-tailscale cannot tell that this server is running: %s", e)
+
+    def listen(self):
+        # Only one server at a time may look for a stale socket and replace it.
+        fd = os.open(self.path + ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.remove_stale()
+            self.sock = socket.socket(socket.AF_UNIX)
+            self.sock.bind(self.path)
+            os.chmod(self.path, 0o600)  # before listen(): nobody can connect yet
+            st = os.lstat(self.path)
+            self.identity = st.st_dev, st.st_ino
+            self.sock.listen(CONTROL_CLIENTS)
+            self.sock.settimeout(WATCH_INTERVAL)
+        finally:
+            os.close(fd)
+
+    def remove_stale(self):
+        try:
+            st = os.lstat(self.path)
+        except FileNotFoundError:
+            return
+        if not stat.S_ISSOCK(st.st_mode) or st.st_uid != os.getuid():
+            raise OSError(f"{self.path} is not a socket of this user")
+        with socket.socket(socket.AF_UNIX) as probe:
+            probe.settimeout(CONTROL_TIMEOUT)
+            try:
+                probe.connect(self.path)
+            except ConnectionRefusedError:
+                os.unlink(self.path)  # nobody listens any more
+                return
+        raise OSError(f"another server is using {self.path}")
+
+    def run(self):
+        clients = []
+        while not self.stop.is_set():
+            try:
+                conn, _ = self.sock.accept()
+            except TimeoutError:
+                continue
+            except OSError as e:
+                if not self.stop.is_set():
+                    log.warning("control socket: %s", e)
+                    self.stop.wait(EVENT_RETRY)
+                continue
+            if not self.slots.acquire(blocking=False):
+                conn.close()
+                continue
+            thread = threading.Thread(target=self.serve, args=(conn,), daemon=True)
+            try:
+                thread.start()
+            except (RuntimeError, OSError, MemoryError):
+                conn.close()
+                self.slots.release()
+                continue
+            clients = [t for t in clients if t.is_alive()] + [thread]
+        deadline = time.monotonic() + CONTROL_TIMEOUT
+        for thread in clients:
+            thread.join(max(0.0, deadline - time.monotonic()))
+
+    def serve(self, conn):
+        try:
+            with conn:
+                if peer_uid(conn) != os.getuid():
+                    return
+                # A total deadline: trickled bytes do not extend it.
+                deadline = time.monotonic() + CONTROL_TIMEOUT
+                data = b""
+                while b"\n" not in data and len(data) <= CONTROL_MAX_REQUEST:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        return
+                    conn.settimeout(left)
+                    chunk = conn.recv(CONTROL_MAX_REQUEST + 1 - len(data))
+                    if not chunk:
+                        return
+                    data += chunk
+                if len(data) > CONTROL_MAX_REQUEST:
+                    reply = {"ok": False, "error": "request too long"}
+                else:
+                    reply = self.answer(data.split(b"\n")[0])
+                conn.settimeout(CONTROL_TIMEOUT)
+                conn.sendall(json.dumps(reply).encode() + b"\n")
+        except OSError as e:
+            log.debug("control client: %s", e)
+        finally:
+            self.slots.release()
+
+    def answer(self, line):
+        try:
+            request = json.loads(line)
+            command = request["command"]
+            if command == "status":
+                found = [s.status() for s in self.sessions()]
+                return {"ok": True, "sessions": [f for f in found if f],
+                        "saved": self.gate.nodes()}
+            if command == "forget-tailscale":
+                return forget_tailscale(self.gate, str(request["target"]), self.sessions)
+            if command == "disconnect":
+                target = str(request["target"])
+                chosen = [s for s in self.sessions()  # audio ends with its screen session
+                          if not (s.closed or s.leaving or s.audio_only)
+                          and target in ("all", str(s.number))]
+                if not chosen and target != "all":
+                    return {"ok": False, "error": f"no session {clean_text(target)}"}
+                done, closing = [], []
+                for s in chosen:
+                    (done if s.disconnect() else closing).append(s.number)
+                return {"ok": True, "disconnected": done, "closing": closing}
+            return {"ok": False, "error": "unknown command"}
+        except (ValueError, KeyError, TypeError, RecursionError):
+            return {"ok": False, "error": "bad request"}
+        except (RuntimeError, OSError, MemoryError) as e:  # no thread for a disconnect
+            return {"ok": False, "error": str(e)}
+
+    def close(self):
+        """Stop answering and remove the socket, unless it is no longer this server's."""
+        self.stop.set()
+        if self.running is not None:
+            os.close(self.running)
+            self.running = None
+        # Before the socket is closed: until then its inode cannot be used by another file.
+        if self.identity:
+            try:
+                st = os.lstat(self.path)
+                if (st.st_dev, st.st_ino) == self.identity:
+                    os.unlink(self.path)
+            except OSError:
+                pass
+            self.identity = None
+        if self.thread.ident is not None:
+            self.thread.join()
+        if self.sock:
+            self.sock.close()
+
+
+def forget_tailscale(gate, target, sessions):
+    """Remove the saved permission of a node, given by name, stable ID or "all", and end its
+    sessions; returns the answer for the control socket."""
+    def is_target(node_id, name):
+        return target in ("all", node_id) or target.casefold() == name.casefold()
+
+    saved = {d["id"]: d["name"] for d in gate.nodes()}
+    ids = {i for i, name in saved.items() if is_target(i, name)}
+    ids |= {s.node.id for s in sessions() if s.node and is_target(s.node.id, s.node.name)}
+    chosen, closing, verifying = [], [], []
+
+    def meant(node):
+        return node.id in ids or is_target(node.id, node.name)
+
+    def disconnect():
+        for s in sessions():
+            if s.closed or s.leaving or s.audio_only:
+                continue
+            with s.input_lock:  # check_tailscale() sets the node under it
+                if s.node:
+                    hit = meant(s.node)
+                else:  # "all" needs no answer from whois; a name or ID is checked then
+                    hit = s.verifying and target == "all"
+                    if s.verifying and not hit:
+                        s.forgets.append(meant)
+                        verifying.append(s.number)
+            if hit:
+                (chosen if s.disconnect() else closing).append(s)
+
+    try:
+        disconnect()  # first: an open prompt must not save the node again
+    finally:
+        removed = gate.forget_nodes(ids)
+    disconnect()      # one that was verified meanwhile
+    if not (ids or chosen or closing or verifying) and target != "all":
+        return {"ok": False,
+                "error": f"no saved or connected Tailscale device {clean_text(target)}"}
+    return {"ok": True, "forgotten": [saved.get(i) or i for i in removed],
+            "disconnected": [s.number for s in chosen],
+            "closing": [s.number for s in closing], "verifying": sorted(set(verifying))}
+
+
+def control_request(request):
+    """The running server's answer; OSError or ValueError if there is none."""
+    path = control_socket_path()
+    if not path:
+        raise OSError("XDG_RUNTIME_DIR is not set")
+    deadline = time.monotonic() + CONTROL_CLIENT_TIMEOUT
+    data = b""
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(CONTROL_CLIENT_TIMEOUT)
+        sock.connect(path)
+        sock.sendall(json.dumps(request).encode() + b"\n")
+        while chunk := sock.recv(65536):
+            data += chunk
+            if len(data) > CONTROL_MAX_REPLY or time.monotonic() > deadline:
+                raise OSError("answer too long")
+    return json.loads(data)
+
+
+def status_table(sessions):
+    if not sessions:
+        return "no viewers connected"
+
+    def text(value, unit=""):
+        return "-" if value in (None, "") else f"{value}{unit}"
+
+    rows = [("ID", "MONITOR", "MODEL", "LINK", "STATE", "SIZE", "CODEC", "FPS", "RTT", "TIME",
+             "INPUT", "AUDIO")]
+    for s in sessions:
+        minutes, seconds = divmod(s["seconds"], 60)
+        link = s["link"]
+        if "tailscale" in s:
+            link += f" ({clean_text(s['tailscale'])})"
+        rows.append((str(s["id"]), text(s["monitor"]), text(clean_text(s["model"])), link,
+                     s["state"], f"{s['width']}x{s['height']}", s["codec"], text(s["fps"]),
+                     text(s["rtt_ms"], " ms"), f"{minutes // 60}:{minutes % 60:02}:{seconds:02}",
+                     "view-only" if s["view_only"] else "yes", s.get("audio", "off")))
+    widths = [max(map(len, column)) for column in zip(*rows)]
+    return "\n".join("  ".join(v.ljust(w) for v, w in zip(row, widths)).rstrip()
+                     for row in rows)
+
+
+def saved_table(saved):
+    rows = [f"  {clean_text(d['name']) or '-'}  {clean_text(d['id'], 64)}  "
+            f"{'screen and input' if d['input'] else 'view-only'}" for d in saved]
+    return "\n".join(["saved Tailscale devices:", *rows])
+
+
+def control_command(argv):
+    """"status", "disconnect" and "forget-tailscale": they need neither Hyprland, sdcap nor
+    uinput."""
+    p = argparse.ArgumentParser(prog="sidedisplay.py",
+                                description="Talk to the running server.")
+    commands = p.add_subparsers(dest="command", required=True)
+    status = commands.add_parser("status", help="list the connected viewers")
+    status.add_argument("--json", action="store_true", help="machine-readable output")
+    disconnect = commands.add_parser("disconnect", help="disconnect a viewer")
+    disconnect.add_argument("target", metavar="ID|all", help="session number from status")
+    forget = commands.add_parser("forget-tailscale",
+                                 help="remove a saved Tailscale device and disconnect it")
+    forget.add_argument("target", metavar="NAME|ID|all", help="name or stable ID from status")
+    args = p.parse_args(argv)
+    request = {"command": args.command}
+    if args.command != "status":
+        request["target"] = args.target
+    try:
+        reply = control_request(request)
+    except (FileNotFoundError, ConnectionRefusedError):
+        if args.command != "forget-tailscale":
+            sys.exit("hypr-sidedisplay is not running (or has no control socket)")
+        gate = Gatekeeper()
+        running = server_running(gate.server_lock_file)
+        if running:
+            state = ("warning: hypr-sidedisplay is running without a usable control socket: "
+                     "open sessions were not closed")
+        elif running is None:
+            state = ("warning: cannot tell whether hypr-sidedisplay is running: open sessions, "
+                     "if any, were not closed")
+        else:
+            state = "hypr-sidedisplay is not running"
+        print(f"{state}; only the saved file is changed")
+        try:
+            reply = forget_tailscale(gate, args.target, lambda: [])
+        except OSError as e:
+            sys.exit(f"cannot forget: {e}")
+    except (OSError, ValueError) as e:
+        sys.exit(f"no answer from hypr-sidedisplay: {e}")
+    if not reply.get("ok"):
+        sys.exit(f"error: {reply.get('error')}")
+    closing = ", ".join(map(str, reply.get("closing", ())))
+    if closing:
+        closing = f"closing {closing}: a key is still being written and may yet arrive"
+    if args.command == "disconnect":
+        done = ", ".join(map(str, reply["disconnected"]))
+        if done or not closing:
+            print(f"disconnected {done}" if done else "no viewers connected")
+        if closing:
+            print(closing)
+    elif args.command == "forget-tailscale":
+        names = ", ".join(clean_text(n, 64) for n in reply["forgotten"])
+        print(f"forgot {names}" if names else "no saved permission to remove")
+        if reply["disconnected"]:
+            print("disconnected " + ", ".join(map(str, reply["disconnected"])))
+        if closing:
+            print(closing)
+        if reply.get("verifying"):
+            waiting = ", ".join(map(str, reply["verifying"]))
+            print(f"still verifying {waiting}: disconnected if it turns out to be that device")
+    elif args.json:
+        print(json.dumps(reply["sessions"]))
+    else:
+        print(status_table(reply["sessions"]))
+        if reply.get("saved"):
+            print(saved_table(reply["saved"]))
+
+
+# --------------------------------------------------------------------------
+# Settings: command line and configuration file
+# --------------------------------------------------------------------------
+
+class ConfigError(Exception):
+    pass
+
+
+def number(kind, name):
+    """An argparse type for a number within RANGES."""
+    low, high = RANGES[name]
+
+    def convert(text):
+        value = kind(text)
+        if not low <= value <= high:
+            raise argparse.ArgumentTypeError(f"must be between {low:g} and {high:g}")
+        return value
+
+    convert.__name__, convert.kind = kind.__name__, kind  # argparse shows the name
+    return convert
+
+
+def build_parser():
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
+                                epilog="Commands for a running server: status [--json], "
+                                       "disconnect ID|all, forget-tailscale NAME|ID|all")
+    p.add_argument("--config",
+                   help="configuration file (default: ~/.config/hypr-sidedisplay/config.toml)")
     p.add_argument("--name", default=socket.gethostname(), help="name shown in the viewer")
     p.add_argument("--bind", default="0.0.0.0", help="TCP listen address")
-    p.add_argument("--port", type=int, default=PORT, help="TCP port (viewers expect 28252)")
+    p.add_argument("--port", type=number(int, "port"), default=PORT,
+                   help="TCP port (viewers expect 28252)")
     p.add_argument("--position", default="auto-right",
                    help="Hyprland position of the virtual monitor (e.g. auto-right, 4480x0)")
-    p.add_argument("--scale", type=float, default=1.0, help="Hyprland scale of the virtual monitor")
-    p.add_argument("--quality", type=int, help="JPEG quality 1-100 (default: viewer setting)")
+    p.add_argument("--scale", type=number(float, "scale"), default=1.0,
+                   help="Hyprland scale of the virtual monitor")
+    p.add_argument("--no-remember-layout", action="store_true",
+                   help="do not restore a device's last monitor position and scale")
+    p.add_argument("--quality", type=number(int, "quality"),
+                   help="JPEG quality 1-100 (default: viewer setting)")
     p.add_argument("--subsampling", type=int, choices=range(6),
                    help="0=4:4:4 1=4:2:2 2=4:2:0 (default: viewer setting)")
-    p.add_argument("--fps", type=int, help="frame rate cap (default: viewer setting)")
-    p.add_argument("--window", type=int, default=3,
+    p.add_argument("--fps", type=number(int, "fps"),
+                   help="frame rate cap (default: viewer setting)")
+    p.add_argument("--window", type=number(int, "window"), default=3,
                    help="frames sent ahead of the viewer's acknowledgements (default 3)")
     p.add_argument("--codec", choices=["auto", "mjpeg", "h264"], default="auto",
                    help="auto follows the viewer's compression setting (default)")
@@ -2001,13 +3519,133 @@ def parse_args(argv=None):
     p.add_argument("--approval", choices=["ask", "remember", "off"], default="ask",
                    help="confirm network viewers on the desktop every time (default), once per "
                         "device, or never")
+    p.add_argument("--tailscale", choices=["ask", "off"], default="ask",
+                   help="verify devices connecting over Tailscale and offer to always allow "
+                        "them (default), or treat them like any network device")
     p.add_argument("--view-only", action="store_true",
                    help="ignore touch, pen and keyboard input from viewers")
+    p.add_argument("--audio", choices=["sink", "mirror", "off"], default="sink",
+                   help="audio for a network viewer that asks: play into a virtual speaker on "
+                        "the device (default), copy the default output, or none")
     p.add_argument("--pen", choices=["tablet", "touch"], default="tablet",
                    help="the pen is a drawing tablet with pressure and hover (default), or acts "
                         "as a finger")
     p.add_argument("-v", "--verbose", action="store_true")
-    return p.parse_args(argv)
+    return p
+
+
+def parse_args(argv=None):
+    """The command line; .explicit and .given name the settings it contains."""
+    p = build_parser()
+    args = p.parse_args(argv)
+    for action in p._actions:
+        action.default = argparse.SUPPRESS
+    args.explicit = args.given = frozenset(vars(p.parse_args(argv)))
+    args.devices, args.tailscale_section = {}, {}
+    return args
+
+
+def default_config_file():
+    base = os.environ.get("XDG_CONFIG_HOME", "")
+    if not os.path.isabs(base):
+        base = os.path.expanduser("~/.config")
+    return os.path.join(base, "hypr-sidedisplay", "config.toml")
+
+
+def config_value(action, value):
+    """value as the command line would have produced it for this option."""
+    if action.nargs == 0:  # a switch
+        if type(value) is not bool:
+            raise ConfigError("must be true or false")
+        return value
+    kind = getattr(action.type, "kind", action.type or str)
+    if type(value) not in ((int, float) if kind is float else (kind,)):
+        raise ConfigError("must be " + {int: "an integer", float: "a number",
+                                        str: "a string"}[kind])
+    if action.dest in RANGES:
+        low, high = RANGES[action.dest]
+        if not low <= value <= high:
+            raise ConfigError(f"must be between {low:g} and {high:g}")
+    if action.choices is not None and value not in action.choices:
+        raise ConfigError("must be one of " + ", ".join(map(str, action.choices)))
+    return kind(value)
+
+
+def config_section(table, prefix, options, allowed, kind="device"):
+    """{setting: value} from a table of the file; prefix names it in error messages."""
+    values = {}
+    for key, value in table.items():
+        dest = key.replace("-", "_")
+        try:
+            if dest not in options:
+                raise ConfigError("unknown key")
+            if dest not in allowed:
+                raise ConfigError(f"not allowed in a {kind} section")
+            if dest in values:
+                raise ConfigError("set twice")
+            values[dest] = config_value(options[dest], value)
+        except ConfigError as e:
+            raise ConfigError(f"{prefix}{key!r}: {e}") from None
+    return values
+
+
+def apply_config(args):
+    """Read the configuration file into args, once, at startup.
+
+    The command line wins over the [tailscale] section (see tailscale_args), which wins over a
+    [device."MODEL"] section (see session_args), which wins over the top level of the file,
+    which wins over the defaults. "tailscale" as a string is the --tailscale option."""
+    path = args.config if args.config is not None else default_config_file()
+    try:
+        with open(path, "rb") as f:
+            data = tomllib.load(f)
+    except FileNotFoundError as e:
+        if args.config is None:
+            return
+        raise ConfigError(f"config {path}: {e.strerror}") from None
+    except (OSError, ValueError, RecursionError) as e:
+        raise ConfigError(f"config {path}: {' '.join(str(e).split())}") from None
+    options = {a.dest: a for a in build_parser()._actions if a.dest not in ("help", "config")}
+    try:
+        sections = data.pop("device", {})
+        if not isinstance(sections, dict) or not all(
+                isinstance(s, dict) for s in sections.values()):
+            raise ConfigError("'device': must hold [device.\"MODEL\"] sections")
+        section = data.pop("tailscale") if isinstance(data.get("tailscale"), dict) else {}
+        section = config_section(section, "tailscale.", options, TAILSCALE_SETTINGS,
+                                 "tailscale")
+        top = config_section(data, "", options, options.keys())
+        devices = {model: config_section(table, f"device.{model!r}.", options, DEVICE_SETTINGS)
+                   for model, table in sections.items()}
+    except ConfigError as e:
+        raise ConfigError(f"config {path}: {e}") from None
+    for dest, value in top.items():
+        if dest not in args.explicit:
+            setattr(args, dest, value)
+    args.given = args.explicit | top.keys()
+    args.devices = devices
+    args.tailscale_section = section
+
+
+def session_args(args, model):
+    """A copy of args with the settings for this model. args itself stays as it is."""
+    return with_section(args, getattr(args, "devices", {}).get(model, {}))
+
+
+def tailscale_args(args):
+    """A copy of a session's args with the settings for a verified Tailscale connection."""
+    return with_section(args, getattr(args, "tailscale_section", {}))
+
+
+def with_section(args, section):
+    own = argparse.Namespace(**vars(args))
+    for dest, value in section.items():
+        if dest == "view_only":
+            own.view_only = own.view_only or value  # a section may only restrict
+        elif dest not in getattr(args, "explicit", ()):
+            setattr(own, dest, value)
+    own.given = frozenset(getattr(args, "given", ())) | section.keys()
+    return own
 
 
 def check_environment(args):
@@ -2020,7 +3658,14 @@ def check_environment(args):
 
 
 def main():
+    if sys.argv[1:2] in (["status"], ["disconnect"], ["forget-tailscale"]):
+        control_command(sys.argv[1:])
+        return
     args = parse_args()
+    try:
+        apply_config(args)
+    except ConfigError as e:
+        sys.exit(str(e))
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
     check_environment(args)
@@ -2040,6 +3685,10 @@ def main():
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:  # accepted connections then tell which interface they came in on
+        srv.setsockopt(socket.IPPROTO_IP, IP_PKTINFO, 1)
+    except OSError as e:
+        log.warning("Tailscale devices cannot be recognised: %s", e)
     srv.bind((args.bind, args.port))
     srv.listen(4)
     log.info("hypr-sidedisplay '%s' listening on %s:%d", args.name, args.bind, args.port)
@@ -2062,6 +3711,13 @@ def main():
                 except (RuntimeError, OSError, MemoryError) as e:
                     log.error("cannot serve %s: %s", transport.peer, e)
         sess.close()
+
+    def current_sessions():
+        with sessions_lock:
+            return [s for s in sessions if not s.done.is_set()]
+
+    control = ControlServer(current_sessions, gate)
+    control.start()
 
     watcher = None
     if not args.no_usb:
@@ -2090,6 +3746,7 @@ def main():
         pass
     finally:
         stop.set()
+        control.close()
         with sessions_lock:
             remaining = list(sessions)
         end_sessions(remaining)
@@ -2115,21 +3772,35 @@ def for_all(action, sessions, timeout):
 
 
 def end_sessions(sessions):
-    """Shut every connection down, then wait; virtual monitors are removed in any case."""
+    """Shut every connection down, then wait; virtual monitors are removed and pw-record
+    processes are reaped in any case."""
+    global _pactl_deadline
+
     def clean_up(s):
         if not (s.thread and s.thread.is_alive()):
             s.close()  # nothing to do if its own thread got there
         s.remove_monitor()
 
-    for_all(Session.send_disconnect, [s for s in sessions if not s.stop.is_set()], FAREWELL_WAIT)
-    for s in sessions:
-        s.stop.set()
-        s.shutdown_socket()
-    deadline = time.monotonic() + SHUTDOWN_TIMEOUT
-    for s in sessions:
-        if s.thread and s.thread.is_alive():
-            s.thread.join(max(0.0, deadline - time.monotonic()))
-    for_all(clean_up, sessions, REMOVAL_WAIT)
+    _pactl_deadline = time.monotonic() + PACTL_SHUTDOWN_TIMEOUT
+    try:
+        for_all(Session.send_disconnect, [s for s in sessions if not s.stop.is_set()],
+                FAREWELL_WAIT)
+        for s in sessions:
+            s.stop.set()
+            s.shutdown_socket()
+        deadline = time.monotonic() + SHUTDOWN_TIMEOUT
+        for s in sessions:
+            if s.thread and s.thread.is_alive():
+                s.thread.join(max(0.0, deadline - time.monotonic()))
+        for_all(clean_up, sessions, REMOVAL_WAIT)
+    finally:
+        # A speaker whose default could not be restored in time just disappears.
+        with _captures_lock:
+            for proc in _captures:
+                proc.kill()
+                proc.wait()
+            _captures.clear()
+            _pactl_deadline = None
 
 
 if __name__ == "__main__":

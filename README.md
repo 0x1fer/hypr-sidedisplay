@@ -30,6 +30,7 @@ Android viewer  ── UDP 28252 discovery ──▶  sidedisplay.py
 * Multi-touch is mapped to the virtual output, the device's keyboard works (Unicode text
   goes through `wtype`), and rotating the device rotates the output.
 * A pen acts as a graphics tablet, with pressure and a cursor that follows it while it hovers.
+* Over Wi-Fi or Tailscale the device can also play the computer's [audio](#audio).
 
 The wire format is described in [PROTOCOL.md](PROTOCOL.md).
 
@@ -40,6 +41,8 @@ The wire format is described in [PROTOCOL.md](PROTOCOL.md).
 * `libnotify` (`notify-send`) and a notification daemon that supports action buttons, for
   the approval prompts
 * optional: `wtype` for Unicode text input, an NVIDIA GPU for NVENC
+* optional, for audio: PipeWire with `pw-record`, and `pactl` (`libpulse`) with
+  `pipewire-pulse` unless you use `--audio mirror`
 * write access to `/dev/uinput` (the udev rule below gives it to the logged-in user)
 
 On Arch Linux:
@@ -55,6 +58,22 @@ git clone https://github.com/0x1fer/hypr-sidedisplay.git
 cd hypr-sidedisplay
 make
 ```
+
+### Arch package
+
+[contrib/aur/PKGBUILD](contrib/aur/PKGBUILD) builds `hypr-sidedisplay-git` from the GitHub
+repository (not from your local changes):
+
+```bash
+cd contrib/aur
+makepkg -si
+```
+
+It installs the udev rule, the user service and the `hypr-sidedisplay` command, which
+replaces `./sidedisplay.py` in the examples below. Skip the manual udev steps; unplug and
+replug the device and log in again instead.
+
+### From the clone
 
 Install the udev rule. It gives the logged-in user access to `/dev/uinput` (touch and
 pen and keyboard input), to Android devices and to the accessory they turn into:
@@ -85,8 +104,10 @@ display" in the notification.
 Options:
 
 ```
+--config PATH           configuration file (see below)
 --position auto-right   position of the virtual output (auto-left, 4480x0, ...)
 --scale 1.5             scale of the virtual output, for high-DPI devices
+--no-remember-layout    do not restore a device's last position and scale
 --quality 80            JPEG/H.264 quality (default: the app's setting)
 --fps 30                frame rate limit
 --subsampling 0         JPEG chroma subsampling: 0 = 4:4:4 (sharp text), 2 = 4:2:0
@@ -101,7 +122,10 @@ Options:
                         (see Security)
 --no-discovery          do not answer discovery broadcasts
 --approval ask          ask | remember | off: confirm network devices (see Security)
+--tailscale ask         ask | off: recognise Tailscale devices (see below)
 --view-only             show the screen only; ignore touch, pen and keyboard
+--audio sink            sink | mirror | off: what the device's audio button gets (see
+                        Audio)
 --pen tablet            tablet | touch: the pen draws with pressure and hover, or acts
                         as a finger
 --port 28252            TCP port (the app expects 28252; useful for testing)
@@ -110,6 +134,122 @@ Options:
 
 `SDCAP_DEBUG=1` prints capture and encode times for every frame; `SDCAP_ENCODER=libx264`
 forces a specific H.264 encoder.
+
+### Configuration file
+
+`~/.config/hypr-sidedisplay/config.toml` (or under `$XDG_CONFIG_HOME`; `--config PATH` picks
+another file) holds the same settings under the long option names, and
+`[device."MODEL"]` sections for single tablet models. See
+[contrib/config.toml.example](contrib/config.toml.example). The command line wins over a
+device section, which wins over the top level. A device section may set only `position`,
+`scale`, `quality`, `subsampling`, `fps`, `window`, `codec`, `jpeg-parts`, `full-frames`,
+`pen`, `audio` and `view-only` (which it can turn on, not off). A `[tailscale]` section has
+[its own settings](#settings-for-the-remote-link). The file is read once at startup;
+an unknown key or a bad value stops the server with a message. Needs Python 3.11 or newer.
+
+### Connect from another network with Tailscale
+
+[Tailscale](https://tailscale.com) connects your devices over WireGuard, so the tablet can
+reach the computer from anywhere. The server needs the `tailscale` command and the
+`tailscale0` interface (the default setup, not userspace networking).
+
+1. Turn Tailscale on, on the computer and on the Android device, in the same tailnet.
+2. In the spacedesk app, add the computer's Tailscale address (`100.x.y.z`, shown by
+   `tailscale ip -4`) with "+". Discovery does not work over Tailscale: type the address.
+3. **Connect for the first time while you are at the computer**, check the device and account
+   name in the notification and choose **Always allow**. Later connections of that device
+   get in without a question; a notification on the computer tells you about each one.
+
+Screen, input, keystrokes and audio are encrypted by WireGuard between the two
+devices. The computer must be switched on, awake and logged in to Hyprland.
+
+A connection counts as Tailscale only if its address is in `100.64.0.0/10`, it arrived on
+`tailscale0` and `tailscale whois` confirms the node. Otherwise it is treated like any other
+network connection. "Always allow" is stored under the node's stable ID in `tailscale.json`,
+next to `trusted.json`; if given with view-only, it is not enough for input. A plain "Allow"
+is for one connection, also with `--approval remember`. For any address in `100.64.0.0/10`,
+verified or not, the ID the app sends lets nobody in and is not saved as a permission: such a
+connection that is not let in as a saved node is asked about every time. (The ID still keys the
+[remembered position](#remembered-position) in `layouts.json` and pairs audio with its screen.)
+The notification's title says whether the device is verified; the name under "Calls itself" is
+whatever the app claims. `--tailscale off` (or `tailscale = "off"` at the top of the
+configuration file, instead of a `[tailscale]` section) turns verification off and ignores the
+saved permissions; the rule about the app's ID in that range stays.
+
+```bash
+./sidedisplay.py status                   # also lists the saved Tailscale devices
+./sidedisplay.py forget-tailscale pixel   # a name or stable ID, or: all
+```
+
+`forget-tailscale` removes the permission and disconnects the device. Connections still being
+verified are ended too (`all`: at once; a name or ID: if they turn out to be that device). An
+"Always allow" answered to a notification that was opened before is not saved. Without the
+control socket, only the file is changed, and the command says whether a running server's
+sessions stayed open.
+
+#### Settings for the remote link
+
+A `[tailscale]` section may set `codec`, `fps`, `quality`, `subsampling`, `window`, `scale`,
+`jpeg-parts`, `full-frames`, `audio` and `view-only` (on, not off). It applies to verified
+Tailscale
+connections; `view-only` also to unverified ones from `100.64.0.0/10`. The command line wins
+over `[tailscale]`, which wins over a device section, which wins over the top level. If no
+`codec` is set anywhere, a verified Tailscale connection uses H.264 whatever the app asks
+for, because MJPEG can take up to 170 Mbit/s (unless the device cannot decode H.264).
+
+```toml
+[tailscale]
+fps = 30
+quality = 70
+window = 6
+```
+
+### Audio
+
+Tap the audio button in the spacedesk app while the display is connected, and tap it again
+to stop. This works over Wi-Fi and Tailscale only: the app has no audio over USB.
+
+* `--audio sink` (default): a virtual speaker named after the device appears and becomes the
+  default output, so the computer's sound plays on the tablet. When it goes away, the default
+  goes back to the speaker of another device that is still playing, else to the previous
+  output, unless you have chosen another one meanwhile.
+* `--audio mirror`: the tablet gets a copy of what the default output plays. Nothing is
+  changed; the computer's speakers keep playing.
+* `--audio off`: the audio button gets nothing.
+
+Audio goes only to a device whose display is connected and allowed, from the same address; it
+never raises a prompt of its own. If one of the two connections comes over Tailscale, both
+have to be verified as the same node. It ends with the display session. The stream is
+uncompressed (about 1.5 Mbit/s); if the network cannot keep up, old sound is dropped instead
+of building up a delay.
+
+### Remembered position
+
+When a session ends, the position and scale of its monitor are saved per device in
+`layouts.json`, next to `trusted.json` (32 devices at most). So you can move the monitor
+with `hyprctl` or a monitor tool and find it there next time. A saved position is used only
+if the monitor would overlap no other one and touch at least one; otherwise `--position`
+applies. The same happens during a session when a rotation or a new resolution makes a
+restored position unfit; a monitor you have moved by hand stays where it is. When two devices
+connect at once, their monitors are placed one after the other, and one that would wait too
+long gets `--position`. A `position` or `scale` set on the command line or in the file always
+wins. Such a `scale` is not saved either, unless you change it during the session.
+`--no-remember-layout` turns this off.
+
+### Status and disconnect
+
+```bash
+./sidedisplay.py status            # or: status --json
+./sidedisplay.py disconnect 2      # the ID from status, or: all
+```
+
+`status` also shows whether a viewer is getting audio (`sink`, `mirror` or `off`), and
+`disconnect` ends the audio too.
+
+They talk to the running server through `$XDG_RUNTIME_DIR/hypr-sidedisplay.sock`. Once
+`disconnect` has answered, no further input of that viewer is applied and a pending approval
+prompt no longer lets it in; the session itself may take a few seconds more to close. If a
+key is still stuck being written, the answer says "closing" instead of "disconnected".
 
 ### Start with Hyprland
 
@@ -155,7 +295,8 @@ applies to an address that twice within 60 s disconnects while its notification 
 The `--approval` options apply to network devices:
 
 * `--approval ask` (default) asks for every connection.
-* `--approval remember` asks once per device and stores its ID in
+* `--approval remember` asks once per device (except from `100.64.0.0/10`, Tailscale's range,
+  where it asks every time) and stores its ID in
   `$XDG_STATE_HOME/hypr-sidedisplay/trusted.json` (default `~/.local/state`). A device allowed
   with `--view-only` is asked again before it may send input. The ID is sent **unencrypted**
   and can be copied and faked by anyone who can observe your network. Delete the file to
@@ -164,8 +305,10 @@ The `--approval` options apply to network devices:
 * `--approval off` lets anyone who can reach the port connect. Use it only on networks you
   fully trust.
 
-Approval does not encrypt anything: screen contents and input, including passwords you type on
-the device, cross the network in clear text. `--view-only` rules out input from viewers.
+Approval does not encrypt anything: screen contents, audio and input, including passwords you
+type on the device, cross the network in clear text, unless the connection runs over
+[Tailscale](#connect-from-another-network-with-tailscale). `--view-only` rules out input from
+viewers.
 
 ### USB devices
 
@@ -210,7 +353,7 @@ about behaviour with a real compositor or device.
 
 * The app's encrypted (password) mode is not supported; the server announces itself as
   unencrypted.
-* No audio.
+* Audio only over Wi-Fi and Tailscale, not over USB, and only from the computer to the device.
 * The pen has pressure and hover, but no tilt, buttons or eraser: the app does not send them.
 * Being a tablet pen, it no longer scrolls when dragged. Hyprland passes its contact only to
   applications with tablet support; in others (e.g. foot) the pen only moves the cursor, so

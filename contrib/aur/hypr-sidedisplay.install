@@ -1,0 +1,8 @@
+post_install() {
+  cat <<'MSG'
+==> To activate the udev rule, unplug and replug the device and log in again
+    (reboot once if /dev/uinput is still not writable).
+==> To start the server with your session, run as your user:
+    systemctl --user enable --now hypr-sidedisplay
+MSG
+}

@@ -258,6 +258,12 @@ class HyprTimeouts(Base):
         self.assertNotIn("\n", logs.output[0])
 
     def test_shutdown_with_hanging_hyprctl_and_many_sessions(self):
+        self.shut_down_while_hyprctl_hangs()
+
+    def test_shutdown_with_hanging_hyprctl_while_positions_are_remembered(self):
+        self.shut_down_while_hyprctl_hangs(no_remember_layout=False)
+
+    def shut_down_while_hyprctl_hangs(self, **args):
         class Waiting(FakeTransport):
             def recv_exact(self, n):
                 self.was_shut_down.wait(15)
@@ -265,7 +271,7 @@ class HyprTimeouts(Base):
 
         sessions, stuck = [], []
         for n in range(10):
-            session = self.session(Waiting(ip=f"192.0.2.{n + 1}", trusted=True))
+            session = self.session(Waiting(ip=f"192.0.2.{n + 1}", trusted=True), **args)
             deliver(session, identification())
             if n < 2:       # the others have no thread of their own that would clean up
                 session.thread = threading.Thread(target=session.run, daemon=True)
