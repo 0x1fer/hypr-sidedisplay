@@ -6,6 +6,14 @@
 //   'F'  capture the next frame immediately: whole output (JPEG) or an IDR frame (H.264)
 //   'D'  wait until the output changes; JPEG encodes only the changed rectangle
 //   'Q'  quit
+// A level byte is not a request and is not answered. It limits the size of the H.264 frames
+// encoded after it is read, and is ignored with JPEG:
+//   '0'        no limit: constant quantiser (the initial level)
+//   '1'..'6'   frame budget of 208, 125, 80, 50, 30 or 20 KiB
+// A change between two limits makes NVENC emit an IDR frame; any other change reopens the
+// encoder, which does the same. While a limit keeps the last frame coarse and no damage
+// arrives for 50 ms, 'D' is answered with that frame encoded again, to sharpen it (at most
+// 40 times in a row).
 // Every request is answered on stdout with a 32-byte little-endian header
 // followed by the encoded bytes:
 //   u32 magic 'SDCF', u32 data_len, u32 out_w, u32 out_h,
@@ -36,7 +44,9 @@
 #include <unistd.h>
 
 #include <libavcodec/avcodec.h>
+#include <libavutil/avutil.h>
 #include <libavutil/buffer.h>
+#include <libavutil/intreadwrite.h>
 #include <libavutil/opt.h>
 #include <libswscale/swscale.h>
 #include <turbojpeg.h>
@@ -58,6 +68,15 @@
 #define CAPTURE_IDLE_MS 100
 #define CAPTURE_RETRY_MS 50
 #define QUIT_GRACE_MS 100
+
+#define H264_FPS 60          /* declared to the encoder: the bitrate is a budget per frame */
+#define MAX_LEVEL 6
+#define REFINE_DELAY_MS 50   /* without damage before the last frame is encoded again */
+#define REFINE_QP_MARGIN 3   /* a frame this close to the target quantiser is sharp */
+#define REFINE_MAX 40        /* in a row */
+
+/* H.264 frame budgets in KiB; level 0 has none. */
+static const int level_kib[MAX_LEVEL + 1] = {0, 208, 125, 80, 50, 30, 20};
 
 struct output {
 	struct wl_output *wl;
@@ -82,7 +101,10 @@ struct buffer {
 	uint32_t format, width, height, stride;
 	bool y_invert;
 	struct rect damage; /* union in buffer rows, exclusive bounds */
-	bool busy, codec_busy; /* guarded by capture_lock */
+	/* Guarded by capture_lock. The encoder may still hold a reference to a frame
+	 * when the same buffer is encoded again, so those are counted. */
+	bool busy;
+	int codec_refs;
 };
 
 /* One slot each for the compositor, newest frame, encoder and last emission. */
@@ -118,6 +140,7 @@ static int quality = 70;
 static int subsamp = TJSAMP_420;
 static bool use_h264;
 static int jpeg_parts = 1;
+static int level; /* H.264 frame size limit asked for on stdin */
 
 struct stripe {
 	const uint8_t *src;
@@ -155,6 +178,9 @@ static struct {
 	int width, height;
 	enum AVPixelFormat src_fmt;
 	int64_t pts;
+	bool nvenc;
+	int level; /* the context is set up for this one */
+	int qp;    /* average quantiser of the last frame, -1 if unknown */
 	uint8_t *out;
 	size_t out_cap;
 } enc;
@@ -498,7 +524,7 @@ static void capture_frames(struct wl_output *out)
 				timeout = delay;
 		} else {
 			for (size_t i = 0; i < sizeof(buffers) / sizeof(buffers[0]); i++) {
-				if (!buffers[i].busy && !buffers[i].codec_busy) {
+				if (!buffers[i].busy && !buffers[i].codec_refs) {
 					slot = &buffers[i];
 					slot->busy = true;
 					break;
@@ -607,7 +633,7 @@ static void *capture_thread(void *data)
 
 /* ---- output ---- */
 
-static bool poll_commands(int fd, short events, bool wait);
+static bool poll_commands(int fd, short events, bool wait, double until);
 
 static bool write_all(const void *p, size_t n)
 {
@@ -617,7 +643,7 @@ static bool write_all(const void *p, size_t n)
 		if (w < 0) {
 			if (errno == EINTR)
 				continue;
-			if (errno == EAGAIN && poll_commands(STDOUT_FILENO, POLLOUT, true))
+			if (errno == EAGAIN && poll_commands(STDOUT_FILENO, POLLOUT, true, 0))
 				continue;
 			return false;
 		}
@@ -794,6 +820,23 @@ static void h264_close(void)
 	enc.sws = NULL;
 }
 
+/* Map JPEG-style quality (1-100) to a quantiser (40..15). */
+static int target_qp(void)
+{
+	return 40 - quality / 4;
+}
+
+/* One frame may take the budget of level (not 0), at H264_FPS frames a second. */
+static void h264_set_rate(AVCodecContext *c, bool nvenc, int level)
+{
+	int frame_bits = level_kib[level] * 1024 * 8;
+	c->rc_max_rate = (int64_t)frame_bits * H264_FPS;
+	c->rc_buffer_size = frame_bits;
+	/* libx264 stays with crf, capped by the two above. */
+	if (nvenc)
+		c->bit_rate = c->rc_max_rate;
+}
+
 static bool h264_try_open(const char *name, int w, int h, enum AVPixelFormat src_fmt)
 {
 	const AVCodec *codec = avcodec_find_encoder_by_name(name);
@@ -801,13 +844,12 @@ static bool h264_try_open(const char *name, int w, int h, enum AVPixelFormat src
 		return false;
 	AVCodecContext *c = avcodec_alloc_context3(codec);
 	bool nvenc = strstr(name, "nvenc") != NULL;
-	/* Map JPEG-style quality (1-100) to a constant quantiser (40..15). */
-	int qp = 40 - quality / 4;
+	int qp = target_qp();
 
 	c->width = w;
 	c->height = h;
 	c->time_base = (AVRational){1, 1000};
-	c->framerate = (AVRational){60, 1};
+	c->framerate = (AVRational){H264_FPS, 1};
 	c->gop_size = 100000; /* IDR frames only when requested */
 	c->max_b_frames = 0;
 	c->thread_count = 1;  /* the viewer decodes only the first slice of each frame */
@@ -817,8 +859,16 @@ static bool h264_try_open(const char *name, int w, int h, enum AVPixelFormat src
 		av_opt_set(c->priv_data, "tune", "ull", 0);
 		av_opt_set_int(c->priv_data, "zerolatency", 1, 0);
 		av_opt_set_int(c->priv_data, "delay", 0, 0);
-		av_opt_set(c->priv_data, "rc", "constqp", 0);
-		av_opt_set_int(c->priv_data, "qp", qp, 0);
+		if (level) {
+			/* Keeps to the budget. CBR pads small frames up to it, and
+			 * vbr with cq overshoots it. */
+			av_opt_set(c->priv_data, "rc", "vbr", 0);
+			av_opt_set_int(c->priv_data, "qmin", qp, 0);
+			av_opt_set_int(c->priv_data, "qmax", 51, 0);
+		} else {
+			av_opt_set(c->priv_data, "rc", "constqp", 0);
+			av_opt_set_int(c->priv_data, "qp", qp, 0);
+		}
 	} else {
 		av_opt_set(c->priv_data, "preset", "ultrafast", 0);
 		av_opt_set(c->priv_data, "tune", "zerolatency", 0);
@@ -826,6 +876,8 @@ static bool h264_try_open(const char *name, int w, int h, enum AVPixelFormat src
 		av_opt_set_double(c->priv_data, "crf", qp, 0);
 	}
 	av_opt_set_int(c->priv_data, "forced-idr", 1, 0);
+	if (level)
+		h264_set_rate(c, nvenc, level);
 
 	if (avcodec_open2(c, codec, NULL) < 0) {
 		avcodec_free_context(&c);
@@ -850,7 +902,10 @@ static bool h264_try_open(const char *name, int w, int h, enum AVPixelFormat src
 	enc.width = w;
 	enc.height = h;
 	enc.src_fmt = src_fmt;
-	fprintf(stderr, "sdcap: H.264 encoder %s %dx%d qp %d\n", name, w, h, qp);
+	enc.nvenc = nvenc;
+	enc.level = level;
+	enc.qp = -1;
+	fprintf(stderr, "sdcap: H.264 encoder %s %dx%d qp %d level %d\n", name, w, h, qp, level);
 	return true;
 }
 
@@ -869,8 +924,7 @@ static void release_codec_buffer(void *opaque, uint8_t *data)
 	(void)data;
 	struct buffer *buffer = opaque;
 	pthread_mutex_lock(&capture_lock);
-	buffer->codec_busy = false;
-	bool free_slot = !buffer->busy;
+	bool free_slot = --buffer->codec_refs == 0 && !buffer->busy;
 	pthread_mutex_unlock(&capture_lock);
 	if (free_slot)
 		wake(capture_wake);
@@ -882,6 +936,15 @@ static size_t h264_encode(struct buffer *buffer, bool idr)
 	int W = buffer->width & ~1, H = buffer->height & ~1; /* 4:2:0 needs even sizes */
 	enum AVPixelFormat src_fmt =
 		pixel_format(buffer->format) == TJPF_RGBX ? AV_PIX_FMT_RGB0 : AV_PIX_FMT_BGR0;
+	if (enc.ctx && enc.level != level) {
+		if (enc.nvenc && enc.level && level) {
+			/* NVENC reconfigures itself on the next frame and makes it an IDR. */
+			h264_set_rate(enc.ctx, true, level);
+			enc.level = level;
+		} else {
+			h264_close(); /* opened again below */
+		}
+	}
 	if (!enc.ctx || enc.width != W || enc.height != H || enc.src_fmt != src_fmt) {
 		if (!h264_open(W, H, src_fmt))
 			return 0;
@@ -912,7 +975,7 @@ static size_t h264_encode(struct buffer *buffer, bool idr)
 		if (!enc.frame->buf[0])
 			return 0;
 		pthread_mutex_lock(&capture_lock);
-		buffer->codec_busy = true;
+		buffer->codec_refs++;
 		pthread_mutex_unlock(&capture_lock);
 		enc.frame->data[0] = top;
 		enc.frame->linesize[0] = stride;
@@ -931,7 +994,13 @@ static size_t h264_encode(struct buffer *buffer, bool idr)
 		return 0;
 
 	size_t len = 0;
+	enc.qp = -1;
 	while (avcodec_receive_packet(enc.ctx, enc.pkt) == 0) {
+		size_t stats_size;
+		const uint8_t *stats =
+			av_packet_get_side_data(enc.pkt, AV_PKT_DATA_QUALITY_STATS, &stats_size);
+		if (stats && stats_size >= 4) /* starts with the quality as le32 */
+			enc.qp = AV_RL32(stats) / FF_QP2LAMBDA;
 		if (len + enc.pkt->size > enc.out_cap) {
 			enc.out_cap = (len + enc.pkt->size) * 2;
 			enc.out = realloc(enc.out, enc.out_cap);
@@ -1064,8 +1133,9 @@ static struct {
 	double quit_at;
 } commands;
 
-/* Read ahead while waiting for a frame or a writable output pipe. */
-static bool poll_commands(int fd, short events, bool wait)
+/* Read ahead while waiting for a frame or a writable output pipe. A wait also ends
+ * successfully at the time until, unless that is 0. */
+static bool poll_commands(int fd, short events, bool wait, double until)
 {
 	double deadline = commands.quit_at;
 	int unread = 0;
@@ -1089,6 +1159,12 @@ static bool poll_commands(int fd, short events, bool wait)
 			if (wait)
 				timeout = (int)left + 1;
 		}
+		if (until && wait) {
+			double left = until - now_ms();
+			int ms = left > 0 ? (int)left + 1 : 0;
+			if (timeout < 0 || ms < timeout)
+				timeout = ms;
+		}
 		ret = poll(fds, 2, timeout);
 		if (ret < 0 && errno == EINTR)
 			continue;
@@ -1100,7 +1176,7 @@ static bool poll_commands(int fd, short events, bool wait)
 		deadline = now_ms() + QUIT_GRACE_MS;
 	}
 	if (ret <= 0)
-		return ret == 0 && !wait;
+		return ret == 0 && (!wait || until);
 	if (fd == main_wake && (fds[1].revents & POLLIN))
 		clear_wake(main_wake);
 	if (!fds[0].revents)
@@ -1115,6 +1191,10 @@ static bool poll_commands(int fd, short events, bool wait)
 		if (input[i] == 'Q') {
 			commands.quit_at = now_ms() + QUIT_GRACE_MS;
 			break;
+		}
+		if (input[i] >= '0' && input[i] <= '0' + MAX_LEVEL) {
+			level = input[i] - '0';
+			continue;
 		}
 		if (input[i] != 'F' && input[i] != 'D')
 			continue;
@@ -1139,12 +1219,20 @@ static bool poll_commands(int fd, short events, bool wait)
 	return true;
 }
 
+/* Whether the limit left the last frame coarse enough to be worth encoding again. */
+static bool wants_refine(int refined)
+{
+	return use_h264 && level && enc.ctx && enc.qp > target_qp() + REFINE_QP_MARGIN &&
+	       refined < REFINE_MAX;
+}
+
 static void serve_requests(void)
 {
 	struct buffer *prev = NULL;
 	char cmd = 0;
 	double t_start = 0;
 	int skipped = 0;
+	int refined = 0; /* frames sent again since the last captured one */
 	for (;;) {
 		if ((!cmd && commands.next < commands.end) || (cmd == 'D' && commands.full_pending)) {
 			if (!cmd) {
@@ -1162,7 +1250,7 @@ static void serve_requests(void)
 			begin_request(cmd == 'F');
 		}
 		if (!cmd) {
-			if (commands.quit_at || !poll_commands(main_wake, POLLIN, true))
+			if (commands.quit_at || !poll_commands(main_wake, POLLIN, true, 0))
 				break;
 			continue;
 		}
@@ -1177,20 +1265,14 @@ static void serve_requests(void)
 			capture.latest = NULL;
 		}
 		pthread_mutex_unlock(&capture_lock);
-		if (!buffer && !failed) {
-			if (cmd == 'D' && prev && commands.quit_at)
-				break;
-			if (!poll_commands(main_wake, POLLIN, true))
-				break;
-			continue;
-		}
 
-		bool sent = false;
-		bool ok;
-		if (failed) {
-			ok = emit(NULL, 0, width, height, 0, 0, 0, 0);
-		} else {
-			struct rect r = full_rect(buffer);
+		/* Without new damage until then, D sends prev again. */
+		double refine_at = cmd == 'D' && prev && wants_refine(refined) ?
+					   t_start + REFINE_DELAY_MS : 0;
+		bool refine = false;
+		struct rect r = {0};
+		if (buffer) {
+			r = full_rect(buffer);
 			if (cmd == 'D' && prev && same_layout(buffer, prev)) {
 				r = buffer->damage;
 				if (!diff_rect(buffer, prev, &r)) {
@@ -1199,19 +1281,44 @@ static void serve_requests(void)
 					pthread_mutex_unlock(&capture_lock);
 					wake(capture_wake);
 					skipped++;
-					if (!poll_commands(main_wake, POLLIN, false))
+					if (!poll_commands(main_wake, POLLIN, false, 0))
 						break;
-					continue;
+					/* Damage without a change does not postpone refining. */
+					if (!refine_at || now_ms() < refine_at || commands.full_pending ||
+					    commands.quit_at)
+						continue;
+					refine = true;
 				}
 			}
-			ok = encode_frame(buffer, r, cmd == 'F', t_start, skipped, &sent);
+		} else if (!failed) {
+			if (cmd == 'D' && prev && commands.quit_at)
+				break;
+			if (!refine_at || now_ms() < refine_at) {
+				if (!poll_commands(main_wake, POLLIN, true, refine_at))
+					break;
+				continue;
+			}
+			refine = true;
 		}
+		if (refine) {
+			buffer = prev; /* still busy, so the capture thread leaves it alone */
+			r = full_rect(prev);
+		}
+
+		bool sent = false;
+		bool ok;
+		if (failed)
+			ok = emit(NULL, 0, width, height, 0, 0, 0, 0);
+		else
+			ok = encode_frame(buffer, r, cmd == 'F', t_start, skipped, &sent);
+		if (sent)
+			refined = refine ? refined + 1 : 0;
 		pthread_mutex_lock(&capture_lock);
 		if (sent) {
-			if (prev)
+			if (prev && prev != buffer)
 				prev->busy = false;
 			prev = buffer;
-		} else if (buffer) {
+		} else if (buffer && buffer != prev) {
 			buffer->busy = false;
 			/* The client never received this damage. Take a new complete
 			 * snapshot so the next D can compare against the last send. */

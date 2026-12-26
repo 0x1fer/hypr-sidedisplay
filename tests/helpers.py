@@ -41,7 +41,8 @@ def wait_until(predicate, timeout=3.0, what="condition"):
 
 def make_args(**overrides):
     values = dict(approval="ask", view_only=False, quality=None, subsampling=None, fps=None,
-                  window=3, codec="auto", full_frames=False, position="auto-right", scale=1.0,
+                  window=3, codec="auto", bitrate="auto", full_frames=False,
+                  position="auto-right", scale=1.0,
                   jpeg_parts=4, pen="tablet", tailscale="ask", audio="sink",
                   no_remember_layout=True)  # test_layout.py turns it on
     values.update(overrides)
@@ -162,7 +163,11 @@ class FakeCapturer:
         self.waiting_for_damage = threading.Event()
         self.closed = False
         self.interrupted = False
+        self.level = 0
         FakeCapturer.instances.append(self)
+
+    def set_level(self, level):
+        self.level = level
 
     def interrupt(self):
         self.interrupted = True

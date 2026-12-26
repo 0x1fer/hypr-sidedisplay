@@ -25,6 +25,9 @@ Android viewer  ── UDP 28252 discovery ──▶  sidedisplay.py
   frames are sent, only keep-alive pings; if the device stops acknowledging frames, full
   frames are sent to probe it. If the device cannot decode H.264 the server switches it to
   MJPEG.
+* **Slow links:** over Wi-Fi or Tailscale, H.264 frames get smaller while the link is
+  congested, so motion stays fluid, and a picture that stops moving sharpens again
+  (`--bitrate off` keeps the quality constant). USB connections are never limited.
 * **USB:** plug the device in, allow it in the notification on the computer (the first time)
   and confirm the "open with spacedesk" prompt on the device.
 * Multi-touch is mapped to the virtual output, the device's keyboard works (Unicode text
@@ -112,6 +115,7 @@ Options:
 --fps 30                frame rate limit
 --subsampling 0         JPEG chroma subsampling: 0 = 4:4:4 (sharp text), 2 = 4:2:0
 --codec auto            auto | mjpeg | h264 (auto follows the app's setting)
+--bitrate auto          auto | off: smaller H.264 frames on a congested network link
 --window 3              frames sent ahead of the device's acknowledgements
                         (try 4-5 on high-latency Wi-Fi)
 --full-frames           always send whole frames (MJPEG)
@@ -142,8 +146,8 @@ another file) holds the same settings under the long option names, and
 `[device."MODEL"]` sections for single tablet models. See
 [contrib/config.toml.example](contrib/config.toml.example). The command line wins over a
 device section, which wins over the top level. A device section may set only `position`,
-`scale`, `quality`, `subsampling`, `fps`, `window`, `codec`, `jpeg-parts`, `full-frames`,
-`pen`, `audio` and `view-only` (which it can turn on, not off). A `[tailscale]` section has
+`scale`, `quality`, `subsampling`, `fps`, `window`, `codec`, `bitrate`, `jpeg-parts`,
+`full-frames`, `pen`, `audio` and `view-only` (which it can turn on, not off). A `[tailscale]` section has
 [its own settings](#settings-for-the-remote-link). The file is read once at startup;
 an unknown key or a bad value stops the server with a message. Needs Python 3.11 or newer.
 
@@ -189,10 +193,9 @@ sessions stayed open.
 
 #### Settings for the remote link
 
-A `[tailscale]` section may set `codec`, `fps`, `quality`, `subsampling`, `window`, `scale`,
-`jpeg-parts`, `full-frames`, `audio` and `view-only` (on, not off). It applies to verified
-Tailscale
-connections; `view-only` also to unverified ones from `100.64.0.0/10`. The command line wins
+A `[tailscale]` section may set `codec`, `bitrate`, `fps`, `quality`, `subsampling`,
+`window`, `scale`, `jpeg-parts`, `full-frames`, `audio` and `view-only` (on, not off). It
+applies to verified Tailscale connections; `view-only` also to unverified ones from `100.64.0.0/10`. The command line wins
 over `[tailscale]`, which wins over a device section, which wins over the top level. If no
 `codec` is set anywhere, a verified Tailscale connection uses H.264 whatever the app asks
 for, because MJPEG can take up to 170 Mbit/s (unless the device cannot decode H.264).

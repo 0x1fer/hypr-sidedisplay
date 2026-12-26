@@ -171,6 +171,9 @@ queued. Tapping the button again sends DISCONNECT. The viewer has no audio over 
   or delay: no B-frames, no frame threading, no sliced threads.
 * After the viewer's surface is recreated (for example when the app returns from the
   background) its decoder restarts; the server should send an IDR frame on stream PLAY.
+* The bitrate may change within a stream; this needs no message. hypr-sidedisplay lowers it
+  over a congested network link, which adds an IDR frame at each change, and sends further
+  frames of a picture that stopped changing to sharpen it.
 * If decoding fails the viewer disconnects with reason 1 (decoder init) or 2 (decoding).
 
 ## 6. USB (Android Open Accessory)

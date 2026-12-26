@@ -33,6 +33,7 @@ import shutil
 import signal
 import socket
 import stat
+import statistics
 import struct
 import subprocess
 import sys
@@ -121,6 +122,18 @@ EVENT_BIND_TIMEOUT = 1.0  # for hyprctl there; the teardown waits for it
 EVENT_LINE_MAX = 1024     # longer event lines are cut
 USB_STOP_TIMEOUT = 4.0   # for the USB watcher to close its prompt
 
+# H.264 frame size limits over the network (see RateControl). Times are in seconds.
+LEVEL_KIB = (0, 208, 125, 80, 50, 30, 20)  # sdcap's frame budgets by level; 0: no limit
+RATE_HISTORY = 10.0         # the shortest round trip in this time is that of an idle link
+RATE_RECENT = 0.5           # acknowledgements that are judged,
+RATE_SAMPLES = 3            # but at least this many
+RATE_QUEUE_DELAY = 0.06     # round trips this much longer than the shortest mean a queue
+RATE_SMALL_FRAME = 20 * 1024  # smaller frames are not what fills a link
+RATE_MIN_INTERVAL = 2.0     # between two changes
+RATE_RAISE_AFTER = 10.0     # without congestion before the limit is eased by one level
+RATE_RAISE_MAX = 120.0      # that wait doubles when easing fails,
+RATE_RAISE_FAILED = 5.0     # which is when the limit is tightened again this soon
+
 # Kernel liveness checks of TCP viewers (seconds, probes, milliseconds).
 KEEPALIVE_IDLE = 10
 KEEPALIVE_INTERVAL = 5
@@ -153,11 +166,11 @@ RANGES = {"port": (1, 65535), "quality": (1, 100), "fps": (1, 240), "window": (1
 # What a [device."MODEL"] section may set. The viewer names its own model, so nothing that
 # decides who gets in or what the server does belongs here.
 DEVICE_SETTINGS = frozenset({"position", "scale", "quality", "subsampling", "fps", "window",
-                             "codec", "jpeg_parts", "full_frames", "pen", "view_only",
-                             "audio"})
+                             "codec", "bitrate", "jpeg_parts", "full_frames", "pen",
+                             "view_only", "audio"})
 # What the [tailscale] section may set, for verified Tailscale connections.
-TAILSCALE_SETTINGS = frozenset({"codec", "fps", "quality", "subsampling", "window", "scale",
-                                "jpeg_parts", "full_frames", "view_only", "audio"})
+TAILSCALE_SETTINGS = frozenset({"codec", "bitrate", "fps", "quality", "subsampling", "window",
+                                "scale", "jpeg_parts", "full_frames", "view_only", "audio"})
 
 # Tailscale identity. A connection counts only if it also arrived on this interface.
 TAILSCALE = "tailscale"
@@ -743,6 +756,113 @@ class ReloadWatcher:
 
 
 # --------------------------------------------------------------------------
+# Frame size control
+# --------------------------------------------------------------------------
+
+def h264_is_idr(data):
+    """Whether an Annex-B access unit is an IDR frame; SPS and PPS lead those."""
+    start = data.find(b"\0\0\1")
+    return 0 <= start < len(data) - 3 and data[start + 3] & 0x1F in (5, 7)
+
+
+class RateControl:
+    """Picks sdcap's H.264 frame size level from the viewer's acknowledgements.
+
+    Frames that queue on a slow link show as round trips longer than usual: the limit is then
+    tightened to what the measured throughput carries, and eased again step by step. The
+    caller passes the time in and serialises the calls."""
+
+    def __init__(self, network):
+        self.network = network  # otherwise there is never a limit
+        self.level = 1          # kept across capture helpers
+        self.active = False     # the current stream is limited
+        self.fps = 60
+        self.changed = self.raised = float("-inf")
+        self.raise_after = RATE_RAISE_AFTER
+        self.reset()
+
+    def reset(self):
+        """Forget the measurements, not the level."""
+        # (time of the ack, round trip, size, is IDR, bytes per second)
+        self.samples = collections.deque()
+        self.quiet_since = None  # no congestion seen since then
+
+    def select(self, codec, setting, fps):
+        """The level for the next frame of such a stream; setting is --bitrate."""
+        self.active = self.network and codec == "h264" and setting == "auto"
+        self.fps = min(fps, 60)
+        return self.level if self.active else 0
+
+    def ack(self, now, rtt, size, idr):
+        """A frame of size bytes was acknowledged after rtt. Returns the level if it
+        changed, else None."""
+        if not self.active:
+            return None
+        while self.samples and self.samples[0][0] < now - RATE_HISTORY:
+            self.samples.popleft()
+        # What was acknowledged since this frame left was on the way with it.
+        delivered = size
+        for acked, _, earlier, _, _ in reversed(self.samples):
+            if acked <= now - rtt:
+                break
+            delivered += earlier
+        self.samples.append((now, rtt, size, idr, delivered / max(rtt, 1e-3)))
+        if self.quiet_since is None:
+            self.quiet_since = now
+        recent = self.recent(now)
+        if self.congested(recent):
+            self.quiet_since = now
+            if self.level < len(LEVEL_KIB) - 1 and now - self.changed >= RATE_MIN_INTERVAL:
+                return self.tighten(now, recent)
+        elif (self.level > 1
+              and now - max(self.quiet_since, self.changed) >= self.raise_after):
+            self.level -= 1
+            self.changed = self.raised = now
+            return self.level
+        return None
+
+    def recent(self, now):
+        """The latest samples that say something about the current level."""
+        recent = []
+        for sample in reversed(self.samples):
+            acked, rtt, _, idr, _ = sample
+            if (acked < now - RATE_MIN_INTERVAL
+                    or (acked < now - RATE_RECENT and len(recent) >= RATE_SAMPLES)):
+                break
+            # IDR frames are large whatever the limit, and frames sent before a change
+            # were encoded at the old level.
+            if not idr and acked - rtt >= self.changed:
+                recent.append(sample)
+        return recent
+
+    def congested(self, recent):
+        if len(recent) < RATE_SAMPLES:
+            return False
+        delay = statistics.median(s[1] for s in recent) - min(s[1] for s in self.samples)
+        return (delay > RATE_QUEUE_DELAY
+                and statistics.fmean(s[2] for s in recent) > RATE_SMALL_FRAME)
+
+    def tighten(self, now, recent):
+        # The loosest level whose frames the link carries at the full frame rate, but at
+        # least one tighter than now.
+        # Only frames that had to queue measure the link; the others say what was sent. The
+        # median: while the queue fills, single samples are off in either direction.
+        idle = min(s[1] for s in self.samples)
+        budget = statistics.median(s[4] for s in recent
+                                   if s[1] - idle > RATE_QUEUE_DELAY) / self.fps
+        fits = next((n for n in range(1, len(LEVEL_KIB)) if LEVEL_KIB[n] * 1024 <= budget),
+                    len(LEVEL_KIB) - 1)
+        self.level = max(self.level + 1, fits)
+        if now - self.raised < RATE_RAISE_FAILED:
+            self.raise_after = min(2 * self.raise_after, RATE_RAISE_MAX)
+        else:
+            self.raise_after = RATE_RAISE_AFTER
+        self.raised = float("-inf")
+        self.changed = now
+        return self.level
+
+
+# --------------------------------------------------------------------------
 # Capture helper
 # --------------------------------------------------------------------------
 
@@ -750,10 +870,16 @@ class Capturer:
     def __init__(self, output, quality, subsampling, codec, parts=MAX_PARTS):
         self.codec = codec
         self.interrupted = False
+        self.level = self.sent_level = 0  # H.264 frame size level, see sdcap
         argv = [SDCAP, output, str(quality), str(subsampling), codec]
         if codec == "jpeg":
             argv.append(str(parts))
         self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+    def set_level(self, level):
+        """Limit H.264 frames from the next grab() on. For the thread that grabs: grab()
+        alone writes to sdcap."""
+        self.level = level
 
     def grab(self, full):
         """Returns (data, out_w, out_h, x, y, w, h); data is b'' on capture failure.
@@ -762,7 +888,11 @@ class Capturer:
         before it follow, in order, as further elements (data, x, y, w, h).
 
         full: JPEG encodes the whole output, H.264 emits an IDR frame."""
-        self.proc.stdin.write(b"F" if full else b"D")
+        request = b"F" if full else b"D"
+        if self.level != self.sent_level:
+            request = b"%d" % self.level + request
+            self.sent_level = self.level
+        self.proc.stdin.write(request)
         self.proc.stdin.flush()
         earlier = []
         while True:
@@ -1833,7 +1963,11 @@ class Session:
         self.closed = False
         self.sent_times = collections.deque()  # send time of every unacknowledged frame
         self.sending = False    # the newest of them is still being sent; guarded by flow
+        self.sent_frames = collections.deque()  # (size, is IDR) of each of them
         self.rtts = []
+        # Frame size limit, for network viewers only (USB has no address); guarded by flow.
+        ip = getattr(transport, "ip", None)  # the server listens on IPv4 only
+        self.rate = RateControl(not self.trusted and ip is not None and not ip.startswith("127."))
         self.playing = threading.Event()
         self.playing.set()
         self.need_full = threading.Event()
@@ -1950,8 +2084,12 @@ class Session:
                 now = time.monotonic()
                 if self.ack_lost:
                     self.sent_times.clear()
+                    self.sent_frames.clear()
                     self.next_probe = now + PROBE_INTERVAL
                 self.sent_times.append(now)
+                self.sent_frames.append((
+                    sum(len(part) for _, part in messages),
+                    compression == COMPRESSION_H264 and h264_is_idr(data)))
                 self.sending = True
             try:
                 self.transmit(messages)  # without flow: the receive thread needs it
@@ -1965,6 +2103,8 @@ class Session:
         dropped or acknowledged that one yet. The caller holds flow."""
         while len(self.sent_times) > self.sending:
             self.sent_times.popleft()
+            self.sent_frames.popleft()
+        self.rate.reset()
 
     # ---- main loop ----
     def run(self):
@@ -2625,14 +2765,21 @@ class Session:
 
     # ---- streaming ----
     def on_ack(self):
+        level = None
         with self.flow:
             now = self.last_ack = time.monotonic()
             if self.sent_times:
-                self.rtts.append(now - self.sent_times.popleft())
+                rtt = now - self.sent_times.popleft()
+                size, idr = self.sent_frames.popleft()
+                self.rtts.append(rtt)
+                if not self.ack_lost:  # it may be a late one, for a frame given up on
+                    level = self.rate.ack(now, rtt, size, idr)
             if self.ack_lost:
                 self.ack_lost = False
                 log.info("viewer acknowledges frames again")
             self.flow.notify_all()
+        if level is not None:
+            log.info("H.264 frames limited to %d KiB (level %d)", LEVEL_KIB[level], level)
 
     def check_acks(self):
         """Notice a viewer that stopped acknowledging, and have it probed with full frames."""
@@ -2747,6 +2894,8 @@ class Session:
                         self.delta_grab = not full
                         generation = self.generation
                         transform = self.monitor.transform
+                    with self.flow:
+                        cap.set_level(self.rate.select(cap.codec, self.args.bitrate, fps))
                     jpeg, ow, oh, x, y, w, h, *earlier = cap.grab(full)
                 except (EOFError, ValueError, OSError) as e:
                     self.need_full.set()
@@ -3506,6 +3655,9 @@ def build_parser():
                    help="frames sent ahead of the viewer's acknowledgements (default 3)")
     p.add_argument("--codec", choices=["auto", "mjpeg", "h264"], default="auto",
                    help="auto follows the viewer's compression setting (default)")
+    p.add_argument("--bitrate", choices=["auto", "off"], default="auto",
+                   help="shrink H.264 frames while a network link is congested (default), or "
+                        "keep a constant quality")
     p.add_argument("--no-usb", action="store_true", help="do not accept viewers over USB")
     p.add_argument("--usb-devices", choices=["ask", "all"], default="ask",
                    help="confirm on the desktop before a new Android device is switched into "
