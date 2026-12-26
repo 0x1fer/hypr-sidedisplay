@@ -516,6 +516,8 @@ class Session:
         self.need_full = threading.Event()
         self.need_full.set()
         self.monitor = None
+        self.mode_retries = 0
+        self.mode_retry_at = 0.0
         self.capturer = None
         self.touch = None
         self.keyboard = None
@@ -707,6 +709,29 @@ class Session:
                  subsampling)
 
     # ---- streaming ----
+    def mode_lost(self, ow, oh):
+        """True while the output is not in the viewer's mode; restores the mode.
+
+        A Hyprland config reload drops rules set at runtime, so the output falls back
+        to 1920x1080. H.264 viewers fail when the frame size changes mid-stream.
+        """
+        w, h = self.stream_params[:2]
+        if (ow & ~1, oh & ~1) in ((w & ~1, h & ~1), (h & ~1, w & ~1)):
+            self.mode_retries = 0
+            return False
+        now = time.monotonic()
+        if now < self.mode_retry_at:
+            return True
+        if self.mode_retries >= 5:
+            return False  # Hyprland refuses the mode: stream what there is
+        self.mode_retries += 1
+        self.mode_retry_at = now + 0.5
+        log.warning("%s is %dx%d instead of %dx%d (config reload?), restoring",
+                    self.monitor_name, ow, oh, w, h)
+        self.monitor.apply()
+        self.monitor.bind_device(self.touch_name)
+        return True
+
     def stream_loop(self):
         n_frames = n_bytes = n_timeouts = 0
         last_part_count = 1
@@ -750,6 +775,10 @@ class Session:
                 if not parts[0][0]:
                     time.sleep(0.05)
                     self.need_full.set()
+                    continue
+                if self.mode_lost(parts[0][1], parts[0][2]):
+                    self.need_full.set()
+                    time.sleep(0.05)
                     continue
                 last_part_count = len(parts)
                 compression = COMPRESSION_H264 if h264 else COMPRESSION_MJPEG
