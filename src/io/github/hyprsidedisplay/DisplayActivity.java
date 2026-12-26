@@ -1,9 +1,13 @@
 package io.github.hyprsidedisplay;
 
 import android.app.Activity;
+import android.content.BroadcastReceiver;
 import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.graphics.Color;
+import android.hardware.usb.UsbManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -12,6 +16,8 @@ import android.util.Log;
 import android.view.Display;
 import android.view.Gravity;
 import android.view.InputDevice;
+import android.view.KeyCharacterMap;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
@@ -32,9 +38,15 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
     static final String EXTRA_PORT = "port";
     static final String EXTRA_FPS = "fps";
     static final String EXTRA_QUALITY = "quality";
+    /** Boolean: over the USB accessory; host and port are not used then. */
+    static final String EXTRA_USB = "usb";
 
     private static final String TAG = "sidedisplay";
-    private static final long BACK_WINDOW_MS = 2000;
+    private static final long BAR_MS = 4000;
+    /** A hover that is not followed by anything for this long has left the range. */
+    private static final long PEN_LEAVE_MS = 50;
+
+    private static DisplayActivity latest; // UI thread only
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final Stats stats = new Stats();
@@ -58,12 +70,23 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
     private TextView status;
     private TextView statsView;
     private InputMapper input;
+    private KeyState keys;
+    private KeyboardView keyboard;
+    private QuickBar bar;
+    private SoundSwitch sound;
+    private volatile AudioPlayer player;
     private int reportedWidth;
     private int reportedHeight;
     private float refreshRate;
     private long lastReport;
-    private long lastBack;
     private boolean unbufferedRequested;
+    private boolean usb;
+    private BroadcastReceiver unplugged;
+
+    /** Whether a display is up whose connection has not ended. */
+    static boolean sessionRunning() {
+        return latest != null && !latest.isFinishing() && !latest.connectionClosed;
+    }
 
     /** Keeps the surface at the picture's aspect ratio. */
     private final class PictureLayout extends FrameLayout {
@@ -85,23 +108,26 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        latest = this;
+        usb = getIntent().getBooleanExtra(EXTRA_USB, false);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         chooseDisplayMode();
         pictureWidth = reportedWidth;
         pictureHeight = reportedHeight;
 
-        input = new InputMapper((message, key) -> {
-            Connection c = connection;
-            if (c != null) {
-                c.send(message, key);
-            }
-        });
+        input = new InputMapper(this::send);
+        keys = new KeyState(this::send, (task, millis) -> ui.postDelayed(task, millis),
+                () -> Toast.makeText(this, "Text too long, it was not sent",
+                        Toast.LENGTH_LONG).show());
+        sound = new SoundSwitch(soundOutput());
 
         layout = new PictureLayout(this);
         layout.setBackgroundColor(Color.BLACK);
         surfaceView = new SurfaceView(this);
         surfaceView.getHolder().addCallback(this);
         layout.addView(surfaceView);
+        keyboard = new KeyboardView(this, keys, this::forwardKey);
+        layout.addView(keyboard, new FrameLayout.LayoutParams(1, 1));
 
         status = new TextView(this);
         status.setTextColor(Color.WHITE);
@@ -116,14 +142,19 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
         statsView.setBackgroundColor(0x80000000);
         statsView.setTextSize(11);
         statsView.setPadding(12, 6, 12, 6);
-        statsView.setText("\u2715");
+        statsView.setText(linkName() + "  \u2715");
         statsView.setOnClickListener(v -> v.setVisibility(View.GONE));
         FrameLayout.LayoutParams corner = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP | Gravity.CENTER_HORIZONTAL);
         layout.addView(statsView, corner);
+        addBar();
 
         layout.setOnTouchListener((v, event) -> {
+            if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                hideBar();
+                keyboard.forget(); // the computer's cursor may move
+            }
             onMotion(v, event);
             return true;
         });
@@ -131,8 +162,163 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
             onMotion(v, event);
             return true;
         });
+        // Pen buttons pressed without a movement arrive here.
+        layout.setOnGenericMotionListener((v, event) -> {
+            int action = event.getActionMasked();
+            if (action != MotionEvent.ACTION_BUTTON_PRESS
+                    && action != MotionEvent.ACTION_BUTTON_RELEASE) {
+                return false;
+            }
+            onMotion(v, event);
+            return true;
+        });
         setContentView(layout);
         hideSystemBars();
+        if (usb) {
+            watchCable();
+        }
+    }
+
+    private void send(byte[] message, int key) {
+        Connection c = connection;
+        if (c != null) {
+            c.send(message, key);
+        }
+    }
+
+    private void addBar() {
+        bar = new QuickBar(this, () -> {
+            hideBar();
+            if (!connectionClosed) {
+                keyboard.show();
+            }
+        }, () -> {
+            if (!connectionClosed) {
+                sound.set(!sound.wanted());
+                bar.setSound(sound.wanted());
+                showBar();
+            }
+        }, () -> {
+            statsView.setVisibility(statsView.getVisibility() == View.VISIBLE
+                    ? View.GONE : View.VISIBLE);
+            showBar();
+        }, this::finish);
+        bar.setVisibility(View.GONE);
+        FrameLayout.LayoutParams top = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        top.topMargin = Math.round(32 * getResources().getDisplayMetrics().density);
+        layout.addView(bar, top);
+    }
+
+    private final Runnable hideBar = this::hideBar;
+
+    private void showBar() {
+        ui.removeCallbacks(hideBar);
+        bar.setVisibility(View.VISIBLE);
+        ui.postDelayed(hideBar, BAR_MS);
+    }
+
+    private void hideBar() {
+        ui.removeCallbacks(hideBar);
+        bar.setVisibility(View.GONE);
+    }
+
+    private SoundSwitch.Output soundOutput() {
+        return new SoundSwitch.Output() {
+            @Override
+            public void start() {
+                player = new AudioPlayer(() -> ui.post(() -> {
+                    if (sound.wanted()) {
+                        soundOff("This device cannot play the sound");
+                    }
+                }));
+                DisplayActivity.this.send(Protocol.audio(true), SendQueue.CRITICAL);
+            }
+
+            @Override
+            public void stop(boolean tellComputer) {
+                player.stop();
+                player = null;
+                if (tellComputer) {
+                    DisplayActivity.this.send(Protocol.audio(false), SendQueue.CRITICAL);
+                }
+            }
+        };
+    }
+
+    private void soundOff(String message) {
+        sound.set(false);
+        bar.setSound(false);
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
+    }
+
+    /** Releases everything held on the computer. */
+    private void releaseInput() {
+        input.releaseAll();
+        keys.releaseAll();
+    }
+
+    /** A key of a physical keyboard. False for keys that are Android's. */
+    @SuppressWarnings("deprecation")
+    private boolean forwardKey(KeyEvent event) {
+        if (connectionClosed) {
+            return false;
+        }
+        int code = event.getKeyCode();
+        int action = event.getAction();
+        if (action == KeyEvent.ACTION_MULTIPLE) {
+            String characters = event.getCharacters();
+            if (code != KeyEvent.KEYCODE_UNKNOWN || characters == null) {
+                return false;
+            }
+            keys.type(characters);
+            return true;
+        }
+        int unicode = event.getUnicodeChar() & KeyCharacterMap.COMBINING_ACCENT_MASK;
+        if (KeyState.forwardable(code)) {
+            if (action == KeyEvent.ACTION_DOWN) {
+                keyboard.forget();
+                keys.down(code, unicode, event.getRepeatCount());
+            } else {
+                keys.up(code);
+            }
+            return true;
+        }
+        // A key the computer has no code for, but which stands for a character.
+        if (!event.isSystem() && KeyState.printable(unicode)) {
+            if (action == KeyEvent.ACTION_DOWN) {
+                keys.type(new String(Character.toChars(unicode)));
+            }
+            return true;
+        }
+        return false;
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        return forwardKey(event) || super.dispatchKeyEvent(event);
+    }
+
+    private String linkName() {
+        return usb ? "USB" : "Network";
+    }
+
+    private void watchCable() {
+        unplugged = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                String message = "The USB cable was unplugged";
+                abort(message, Protocol.REASON_NORMAL);
+                UsbAccessories.unplugged();
+                keys.cancel();
+                releaseInput();
+                status.setText(message + "\n\nPress back to return.");
+                status.setVisibility(View.VISIBLE);
+            }
+        };
+        // A broadcast of the system only: no export flag is needed.
+        registerReceiver(unplugged, new IntentFilter(UsbManager.ACTION_USB_ACCESSORY_DETACHED));
     }
 
     /** Reports the physical resolution and asks for the fastest mode at that resolution. */
@@ -188,12 +374,13 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
         if (hasFocus) {
             hideSystemBars();
         } else {
-            input.releaseAll();
+            releaseInput();
         }
     }
 
     private void onMotion(View view, MotionEvent event) {
         boolean stylus = false;
+        int penFlags = 0;
         int count = event.getPointerCount();
         int[] ids = new int[count];
         boolean[] pen = new boolean[count];
@@ -202,6 +389,10 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
             int tool = event.getToolType(i);
             pen[i] = tool == MotionEvent.TOOL_TYPE_STYLUS || tool == MotionEvent.TOOL_TYPE_ERASER;
             stylus |= pen[i];
+            if (pen[i]) {
+                penFlags = PenData.flags(tool == MotionEvent.TOOL_TYPE_ERASER,
+                        event.getButtonState());
+            }
         }
         if (Build.VERSION.SDK_INT >= 30) {
             if (!unbufferedRequested) {
@@ -219,17 +410,34 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
             float[] x = new float[count];
             float[] y = new float[count];
             float[] p = new float[count];
+            float[] tiltX = new float[count];
+            float[] tiltY = new float[count];
             for (int i = 0; i < count; i++) {
                 x[i] = current ? event.getX(i) : event.getHistoricalX(i, h);
                 y[i] = current ? event.getY(i) : event.getHistoricalY(i, h);
                 p[i] = current ? event.getPressure(i) : event.getHistoricalPressure(i, h);
+                if (pen[i]) {
+                    float tilt = current ? event.getAxisValue(MotionEvent.AXIS_TILT, i)
+                            : event.getHistoricalAxisValue(MotionEvent.AXIS_TILT, i, h);
+                    float orientation = current
+                            ? event.getAxisValue(MotionEvent.AXIS_ORIENTATION, i)
+                            : event.getHistoricalAxisValue(MotionEvent.AXIS_ORIENTATION, i, h);
+                    tiltX[i] = PenData.tiltX(tilt, orientation);
+                    tiltY[i] = PenData.tiltY(tilt, orientation);
+                }
             }
             long time = current ? event.getEventTime() : event.getHistoricalEventTime(h);
-            samples[h] = new InputMapper.Sample(time, x, y, p);
+            samples[h] = new InputMapper.Sample(time, x, y, p, tiltX, tiltY);
         }
         input.handle(new InputMapper.Event(event.getActionMasked(), event.getActionIndex(),
-                ids, pen, samples));
+                ids, pen, penFlags, samples));
+        if (input.startsLeaveTimer()) {
+            ui.removeCallbacks(penLeft);
+            ui.postDelayed(penLeft, PEN_LEAVE_MS);
+        }
     }
+
+    private final Runnable penLeft = () -> input.penLeft();
 
     @Override
     public void surfaceCreated(SurfaceHolder holder) {
@@ -254,7 +462,7 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
 
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
-        input.releaseAll();
+        releaseInput();
         stream.pause();
         releaseDecoder();
     }
@@ -320,16 +528,20 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
         int port = getIntent().getIntExtra(EXTRA_PORT, Protocol.DEFAULT_PORT);
         int fps = getIntent().getIntExtra(EXTRA_FPS, 60);
         int quality = getIntent().getIntExtra(EXTRA_QUALITY, 70);
-        if (host == null) {
+        if (host == null && !usb) {
             finish();
             return;
         }
         byte[] identification = Protocol.identification(reportedWidth, reportedHeight, fps,
                 quality, instanceId(), Build.MODEL);
-        connection = new Connection(host, port, identification, new Connection.Listener() {
+        Context app = getApplicationContext(); // the link must not hold on to the activity
+        Transport transport = usb ? new UsbTransport(() -> UsbAccessories.open(app))
+                : new TcpTransport(host, port);
+        connection = new Connection(transport, identification, new Connection.Listener() {
             @Override
             public void onConnected() {
-                showStatus("Waiting for approval on the computer");
+                showStatus(usb ? "Waiting for the computer over USB"
+                        : "Waiting for approval on the computer");
             }
 
             @Override
@@ -373,6 +585,23 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
             }
 
             @Override
+            public void onAudio(byte[] pcm) {
+                AudioPlayer p = player;
+                if (p != null) {
+                    p.offer(pcm);
+                }
+            }
+
+            @Override
+            public void onAudioRefused() {
+                ui.post(() -> {
+                    if (sound.refused()) {
+                        soundOff("The computer cannot send sound");
+                    }
+                });
+            }
+
+            @Override
             public void onClosed(String error) {
                 synchronized (decoderLock) {
                     connectionClosed = true;
@@ -383,9 +612,16 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
                 }
                 String reason = fatalError != null ? fatalError : error;
                 Log.i(TAG, "closed: " + reason);
+                ui.post(() -> {
+                    keys.cancel();
+                    releaseInput();
+                    sound.set(false);
+                    bar.setSound(false);
+                    hideBar();
+                    keyboard.hide();
+                });
                 if (reason != null) {
                     ui.post(() -> {
-                        input.releaseAll();
                         status.setText(reason + "\n\nPress back to return.");
                         status.setVisibility(View.VISIBLE);
                     });
@@ -425,7 +661,7 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
             lastReport = now;
             if (!connectionClosed) {
                 Log.i(TAG, text);
-                statsView.setText(text + "  \u2715");
+                statsView.setText(linkName() + " \u00b7 " + text + "  \u2715");
             }
             ui.postDelayed(this, 1000);
         }
@@ -439,15 +675,25 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        sound.foreground(true);
+    }
+
+    @Override
     protected void onPause() {
-        input.releaseAll();
+        releaseInput();
+        sound.foreground(false);
         super.onPause();
     }
 
     @Override
     protected void onStop() {
         ui.removeCallbacks(report);
-        input.releaseAll();
+        ui.removeCallbacks(hideBar);
+        ui.removeCallbacks(penLeft);
+        keys.cancel();
+        releaseInput();
         Connection c = connection;
         if (c != null) {
             c.close(Protocol.REASON_NORMAL);
@@ -460,18 +706,22 @@ public final class DisplayActivity extends Activity implements SurfaceHolder.Cal
     @Override
     protected void onDestroy() {
         releaseDecoder();
+        if (unplugged != null) {
+            unregisterReceiver(unplugged);
+        }
+        if (latest == this) {
+            latest = null;
+        }
         super.onDestroy();
     }
 
     @Override
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
-        long now = System.currentTimeMillis();
-        if (connectionClosed || now - lastBack < BACK_WINDOW_MS) {
+        if (connectionClosed || bar.getVisibility() == View.VISIBLE) {
             finish();
             return;
         }
-        lastBack = now;
-        Toast.makeText(this, "Press back again to disconnect", Toast.LENGTH_SHORT).show();
+        showBar();
     }
 }

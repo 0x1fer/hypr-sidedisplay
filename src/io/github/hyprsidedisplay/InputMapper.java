@@ -14,8 +14,12 @@ final class InputMapper {
     static final int POINTER_UP = 6;
     static final int HOVER_MOVE = 7;
     static final int HOVER_ENTER = 9;
+    static final int HOVER_EXIT = 10;
+    static final int BUTTON_PRESS = 11;
+    static final int BUTTON_RELEASE = 12;
 
     private static final int KEY_TOUCH_MOVE = 0x100;
+    /** The pen's flags are added, so that moves with different flags are not merged. */
     private static final int KEY_PEN_CONTACT = 0x200;
     private static final int KEY_PEN_HOVER = 0x300;
     private static final float MIN_PRESSURE = 1f / 1024;
@@ -30,12 +34,22 @@ final class InputMapper {
         final float[] x;
         final float[] y;
         final float[] pressure;
+        /** Degrees, see {@link PenData#tiltX}. */
+        final float[] tiltX;
+        final float[] tiltY;
 
         Sample(long timeMs, float[] x, float[] y, float[] pressure) {
+            this(timeMs, x, y, pressure, new float[x.length], new float[x.length]);
+        }
+
+        Sample(long timeMs, float[] x, float[] y, float[] pressure, float[] tiltX,
+                float[] tiltY) {
             this.timeMs = timeMs;
             this.x = x;
             this.y = y;
             this.pressure = pressure;
+            this.tiltX = tiltX;
+            this.tiltY = tiltY;
         }
     }
 
@@ -44,14 +58,22 @@ final class InputMapper {
         final int actionIndex;
         final int[] ids;
         final boolean[] pen;
+        /** Eraser and buttons of the pen, see {@link PenData#flags}. */
+        final int penFlags;
         /** Oldest first; the last one is the current sample. */
         final Sample[] samples;
 
         Event(int action, int actionIndex, int[] ids, boolean[] pen, Sample... samples) {
+            this(action, actionIndex, ids, pen, 0, samples);
+        }
+
+        Event(int action, int actionIndex, int[] ids, boolean[] pen, int penFlags,
+                Sample... samples) {
             this.action = action;
             this.actionIndex = actionIndex;
             this.ids = ids;
             this.pen = pen;
+            this.penFlags = penFlags;
             this.samples = samples;
         }
     }
@@ -69,9 +91,17 @@ final class InputMapper {
     private final int[] slotY = new int[Protocol.MAX_POINTERS];
 
     private boolean penDown;
+    private boolean penHovering;
+    /** A hover ended; unless the pen touches or hovers again it has left. */
+    private boolean leavePending;
+    /** Whether the last handled event started that wait. */
+    private boolean leaveStarted;
     private int penId;
     private int penX;
     private int penY;
+    private float penTiltX;
+    private float penTiltY;
+    private int penFlags;
     private long lastTime;
 
     InputMapper(Sink sink) {
@@ -103,6 +133,7 @@ final class InputMapper {
     }
 
     void handle(Event e) {
+        leaveStarted = false;
         if (e.samples.length == 0) {
             return;
         }
@@ -113,9 +144,12 @@ final class InputMapper {
         if (e.action != DOWN && e.action != MOVE) {
             track(e, now);
         }
+        if (e.action != HOVER_EXIT && hasPen(e)) {
+            leavePending = false;
+        }
         switch (e.action) {
             case DOWN:
-                releaseAll(); // anything still held here was never lifted
+                liftAll(); // anything still held here was never lifted
                 down(e, now);
                 break;
             case POINTER_DOWN:
@@ -132,10 +166,11 @@ final class InputMapper {
                 break;
             case UP:
                 up(e, now);
-                releaseAll();
+                liftAll();
                 break;
             case CANCEL:
-                releaseAll();
+                penFlags &= PenData.ERASER;
+                liftAll();
                 break;
             case HOVER_ENTER:
             case HOVER_MOVE:
@@ -143,14 +178,50 @@ final class InputMapper {
                     hover(e, s);
                 }
                 break;
+            case HOVER_EXIT:
+                // Android also ends the hover just before a touch: see penLeft.
+                leavePending = penHovering && hasPen(e);
+                leaveStarted = leavePending;
+                break;
+            case BUTTON_PRESS:
+            case BUTTON_RELEASE:
+                buttons(e, now);
+                break;
             default:
-                // HOVER_EXIT is not announced by the protocol.
                 break;
         }
     }
 
-    /** Lifts every finger and the pen. */
+    /**
+     * Whether the last event asks for {@link #penLeft} shortly. Events that do not leave a
+     * running timer alone, so that moving fingers cannot put it off.
+     */
+    boolean startsLeaveTimer() {
+        return leaveStarted;
+    }
+
+    /** Whether a hover has ended and nothing of the pen has followed. */
+    boolean leavePending() {
+        return leavePending;
+    }
+
+    /** Reports that the pen left, if nothing followed the end of its hover. */
+    void penLeft() {
+        if (leavePending) {
+            leave();
+        }
+    }
+
+    /** Lifts every finger and the pen, releases its buttons and takes it out of range. */
     void releaseAll() {
+        penFlags &= PenData.ERASER;
+        liftAll();
+        if (penHovering) {
+            leave();
+        }
+    }
+
+    private void liftAll() {
         sendTouch(-1, Protocol.TOUCH_UP, Protocol.TOUCH_UP, SendQueue.CRITICAL, lastTime);
         for (int i = 0; i < held.length; i++) {
             held[i] = false;
@@ -167,12 +238,12 @@ final class InputMapper {
         int y = localY(s.y[i]);
         if (e.pen[i]) {
             liftPen();
-            sendPen(x, y, 0, false, true, SendQueue.CRITICAL);
-            sendPen(x, y, pressure(s.pressure[i]), true, false, SendQueue.CRITICAL);
+            takePen(e, s, i);
+            sendPen(0, false, true, SendQueue.CRITICAL);
+            sendPen(pressure(s.pressure[i]), true, false, SendQueue.CRITICAL);
             penDown = true;
+            penHovering = false;
             penId = e.ids[i];
-            penX = x;
-            penY = y;
             return;
         }
         int slot = slotOf(e.ids[i]);
@@ -195,8 +266,7 @@ final class InputMapper {
         int i = e.actionIndex;
         if (e.pen[i]) {
             if (penDown && e.ids[i] == penId) {
-                penX = localX(s.x[i]);
-                penY = localY(s.y[i]);
+                takePen(e, s, i);
                 liftPen();
             }
             return;
@@ -236,9 +306,8 @@ final class InputMapper {
     private void movePen(Event e, Sample s) {
         for (int i = 0; i < e.ids.length; i++) {
             if (e.pen[i] && penDown && e.ids[i] == penId) {
-                penX = localX(s.x[i]);
-                penY = localY(s.y[i]);
-                sendPen(penX, penY, pressure(s.pressure[i]), true, false, KEY_PEN_CONTACT);
+                takePen(e, s, i);
+                sendPen(pressure(s.pressure[i]), true, false, KEY_PEN_CONTACT | penFlags);
             }
         }
     }
@@ -247,20 +316,54 @@ final class InputMapper {
         for (int i = 0; i < e.ids.length; i++) {
             if (e.pen[i] && inside(s.x[i], s.y[i])) {
                 liftPen();
-                sendPen(localX(s.x[i]), localY(s.y[i]), 0, false, true, KEY_PEN_HOVER);
+                takePen(e, s, i);
+                penHovering = true;
+                sendPen(0, false, true, KEY_PEN_HOVER | penFlags);
             }
         }
+    }
+
+    /** A button changed while the pen did not necessarily move. */
+    private void buttons(Event e, Sample s) {
+        for (int i = 0; i < e.ids.length; i++) {
+            if (!e.pen[i]) {
+                continue;
+            }
+            if (penDown && e.ids[i] == penId) {
+                takePen(e, s, i);
+                sendPen(pressure(s.pressure[i]), true, false, SendQueue.CRITICAL);
+            } else if (!penDown && penHovering && inside(s.x[i], s.y[i])) {
+                takePen(e, s, i);
+                sendPen(0, false, true, SendQueue.CRITICAL);
+            }
+        }
+    }
+
+    private void takePen(Event e, Sample s, int i) {
+        penX = localX(s.x[i]);
+        penY = localY(s.y[i]);
+        penTiltX = s.tiltX[i];
+        penTiltY = s.tiltY[i];
+        penFlags = e.penFlags;
     }
 
     private void liftPen() {
         if (penDown) {
             penDown = false;
-            sendPen(penX, penY, 0, false, false, SendQueue.CRITICAL);
+            sendPen(0, false, false, SendQueue.CRITICAL);
         }
     }
 
-    private void sendPen(int x, int y, float pressure, boolean contact, boolean hover, int key) {
-        sink.send(Protocol.pen(width, height, x, y, pressure, contact, hover), key);
+    private void leave() {
+        leavePending = false;
+        penHovering = false;
+        penFlags = (penFlags & PenData.ERASER) | PenData.LEFT_RANGE;
+        sendPen(0, false, false, SendQueue.CRITICAL);
+    }
+
+    private void sendPen(float pressure, boolean contact, boolean hover, int key) {
+        sink.send(Protocol.pen(width, height, penX, penY, pressure, contact, hover,
+                penTiltX, penTiltY, penFlags), key);
     }
 
     /** Sends all held fingers, the slot {@code primary} (if not -1) first. */
@@ -293,6 +396,15 @@ final class InputMapper {
             }
         }
         return -1;
+    }
+
+    private static boolean hasPen(Event e) {
+        for (boolean pen : e.pen) {
+            if (pen) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private boolean inside(float x, float y) {

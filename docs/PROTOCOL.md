@@ -2,6 +2,7 @@
 
 This is the protocol hypr-sidedisplay speaks with the spacedesk Android viewer app
 (tested with viewer 2.1.38). It is documented here only as far as needed to interoperate.
+Sections 1 to 6 describe that viewer; section 7 is what this client and hypr-sidedisplay add.
 
 All integers are **little-endian**.
 
@@ -187,3 +188,40 @@ queued. Tapping the button again sends DISCONNECT. The viewer has no audio over 
   sends header and payload as separate bulk transfers.
 * Over USB the viewer understands FRAMEBUFFER, AUDIO, PING, DISPLAY_SETTINGS, VISIBILITY and
   DISCONNECT from the server.
+* The accessory stays open across sessions, so data of an earlier one can still arrive. The
+  viewer takes VISIBILITY, which the server sends before the first frame, as the start of its
+  session. Before it, PING is answered and other messages are dropped; a DISCONNECT ends the
+  session only if neither VISIBILITY nor PING follows within 8 s.
+
+## 7. Extension of this client
+
+A client that knows the extension writes into the header of the IDENTIFICATION **that carries
+the payload**:
+
+| off | value |
+|---:|---|
+| 120 | the ASCII bytes `HSD1` |
+| 124 | u32 capability bits: 1 = PEN messages carry the extra fields, 2 = can play AUDIO on the display connection |
+
+Without the magic the bits count as 0. Other bits are ignored, and older servers ignore all of
+this.
+
+### PEN extra fields
+
+Read only if bit 0 was announced; the fields of section 4 are unchanged.
+
+| off | type | value |
+|---:|---|---|
+| 40 | f32 | tilt x: degrees from the vertical, -90 to 90, positive = the pen leans to the right of the picture |
+| 44 | f32 | tilt y: the same, positive = towards the bottom of the picture |
+| 48 | u32 | flags: 1 eraser end, 2 first side button held, 4 second side button held, 8 the pen has left the range (in contact = 0, hover = 0) |
+
+The tilt is rotated like the coordinates. A value that is not finite counts as 0.
+
+### AUDIO on the display connection
+
+Only if bit 1 was announced, the viewer may send a header of type 14 with offset 8 = 1 (start)
+or 0 (stop). The server then sends the AUDIO messages of section 4 (same PCM format) on that
+same connection, over USB as well as TCP, until stop or the end of the session. If sound is not
+allowed or not possible, it answers with one AUDIO header with payload length 0 and offset
+8 = 1 (refused). A second connection with client type 3 keeps working for the spacedesk viewer.

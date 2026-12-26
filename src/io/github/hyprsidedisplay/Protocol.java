@@ -3,12 +3,15 @@ package io.github.hyprsidedisplay;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 
 /** The wire format of docs/PROTOCOL.md. Every message is a 128 byte little-endian header. */
 final class Protocol {
     static final int HEADER_SIZE = 128;
     static final int DEFAULT_PORT = 28252;
     static final int MAX_PAYLOAD = 32 * 1024 * 1024;
+    /** One second of sound. */
+    static final int MAX_AUDIO_PAYLOAD = 192000;
     static final int MIN_SIZE = 2;
     static final int MAX_SIZE = 8192;
 
@@ -19,8 +22,20 @@ final class Protocol {
     static final int EVT_DISPLAY_SETTINGS = 6;
     static final int FRAMEBUFFER_ACK = 7;
     static final int DISCONNECT = 8;
+    static final int INPUT_KEYBOARD = 11;
     static final int INPUT_TOUCH = 12;
     static final int INPUT_PEN = 13;
+    static final int AUDIO = 14;
+
+    /** The extension: magic "HSD1" at offset 120 of the IDENTIFICATION, capabilities at 124. */
+    static final int EXTENSION_MAGIC = 0x31445348;
+    static final int CAP_PEN_EXTRA = 1;
+    static final int CAP_AUDIO = 2;
+
+    static final int KEY_DOWN = 0;
+    static final int KEY_UP = 2;
+    static final int KEY_CHARACTER = 4;
+    static final int KEY_STROKE = 0x8000;
 
     static final int COMPRESSION_MJPEG = 3;
     static final int COMPRESSION_H264 = 4;
@@ -102,10 +117,21 @@ final class Protocol {
         b.putInt(48, 1);
         b.putInt(52, width);
         b.putInt(88, height);
-        b.putInt(124, 0);           // license type
+        b.putInt(120, EXTENSION_MAGIC);
+        b.putInt(124, CAP_PEN_EXTRA | CAP_AUDIO); // the license type in the original protocol
         putString(b.array(), HEADER_SIZE, GUID_BYTES, guid);
         putString(b.array(), HEADER_SIZE + GUID_BYTES, IDENTIFICATION_PAYLOAD - GUID_BYTES, model);
         return b.array();
+    }
+
+    /**
+     * The header of an IDENTIFICATION alone, announcing no payload and no extension: that goes
+     * with the payload.
+     */
+    static byte[] headerOnly(byte[] message) {
+        byte[] header = Arrays.copyOf(message, HEADER_SIZE);
+        ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN).putInt(4, 0).putLong(120, 0);
+        return header;
     }
 
     /** ASCII stored as UTF-16LE, truncated so that at least one NUL remains. */
@@ -166,8 +192,24 @@ final class Protocol {
         return b.array();
     }
 
+    static byte[] key(int keyCode, int unicode, int flags) {
+        ByteBuffer b = message(HEADER_SIZE, INPUT_KEYBOARD, 0);
+        b.putInt(8, keyCode);
+        b.putInt(12, unicode);
+        b.putInt(16, flags);
+        return b.array();
+    }
+
+    /** Asks the server to start or stop sending sound on this connection. */
+    static byte[] audio(boolean start) {
+        ByteBuffer b = message(HEADER_SIZE, AUDIO, 0);
+        b.putInt(8, start ? 1 : 0);
+        return b.array();
+    }
+
+    /** {@code tiltX}, {@code tiltY} and {@code flags} are the extension, see {@link PenData}. */
     static byte[] pen(int viewWidth, int viewHeight, float x, float y, float pressure,
-            boolean contact, boolean hover) {
+            boolean contact, boolean hover, float tiltX, float tiltY, int flags) {
         ByteBuffer b = message(HEADER_SIZE, INPUT_PEN, 0);
         b.putInt(8, viewWidth);
         b.putInt(12, viewHeight);
@@ -176,6 +218,9 @@ final class Protocol {
         b.putFloat(32, pressure);
         b.put(36, (byte) (contact ? 1 : 0));
         b.put(39, (byte) (hover ? 1 : 0));
+        b.putFloat(40, tiltX);
+        b.putFloat(44, tiltY);
+        b.putInt(48, flags);
         return b.array();
     }
 
@@ -190,8 +235,11 @@ final class Protocol {
         if (length < 0 || length > MAX_PAYLOAD) {
             throw new ProtocolException("Invalid payload length " + Integer.toUnsignedString(length));
         }
-        if (length != 0 && type != FRAMEBUFFER) {
+        if (length != 0 && type != FRAMEBUFFER && type != AUDIO) {
             throw new ProtocolException("Unexpected payload on message type " + type);
+        }
+        if (type == AUDIO && length > MAX_AUDIO_PAYLOAD) {
+            throw new ProtocolException("Invalid audio length " + length);
         }
         return new Header(type, length, b.getInt(8), b.getInt(12));
     }

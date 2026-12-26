@@ -1,11 +1,19 @@
 package io.github.hyprsidedisplay;
 
 import android.app.Activity;
+import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.graphics.Insets;
+import android.hardware.usb.UsbAccessory;
+import android.hardware.usb.UsbManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.InputType;
 import android.view.View;
 import android.view.ViewGroup;
@@ -22,15 +30,54 @@ import android.widget.TextView;
 
 import java.util.List;
 
-/** Server address and stream settings. */
+/** Server address, stream settings and the way in over USB. */
 public final class ConnectActivity extends Activity {
     private static final Integer[] FPS_CHOICES = {60, 90, 120};
+    private static final String ACTION_USB_PERMISSION =
+            "io.github.hyprsidedisplay.USB_PERMISSION";
+    private static final long USB_POLL_MS = 1000;
 
     private SharedPreferences prefs;
     private EditText address;
     private Spinner fps;
     private SeekBar quality;
     private LinearLayout recent;
+    private Button usbButton;
+    private final Handler ui = new Handler(Looper.getMainLooper());
+
+    /** Android tells running apps nothing when an accessory appears, so the list is polled. */
+    private final Runnable usbPoll = new Runnable() {
+        @Override
+        public void run() {
+            boolean attached =
+                    UsbAccessories.find(UsbAccessories.manager(ConnectActivity.this)) != null;
+            usbButton.setVisibility(attached ? View.VISIBLE : View.GONE);
+            if (!attached) {
+                UsbAccessories.unplugged();
+            }
+            ui.postDelayed(this, USB_POLL_MS);
+        }
+    };
+
+    private final BroadcastReceiver permission = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            UsbManager manager = UsbAccessories.manager(context);
+            UsbAccessory accessory = UsbAccessories.find(manager);
+            if (accessory != null && manager.hasPermission(accessory)) {
+                startUsb();
+            }
+        }
+    };
+
+    /** A USB session with the saved settings. */
+    static Intent usbSession(Context context) {
+        SharedPreferences saved = context.getSharedPreferences("settings", MODE_PRIVATE);
+        return new Intent(context, DisplayActivity.class)
+                .putExtra(DisplayActivity.EXTRA_USB, true)
+                .putExtra(DisplayActivity.EXTRA_FPS, saved.getInt("fps", 60))
+                .putExtra(DisplayActivity.EXTRA_QUALITY, saved.getInt("quality", 70));
+    }
 
     @Override
     protected void onCreate(Bundle state) {
@@ -60,6 +107,12 @@ public final class ConnectActivity extends Activity {
         button.setText("Connect");
         button.setOnClickListener(v -> connect());
         column.addView(button);
+
+        usbButton = new Button(this);
+        usbButton.setText("Connect over USB");
+        usbButton.setVisibility(View.GONE);
+        usbButton.setOnClickListener(v -> connectUsb());
+        column.addView(usbButton);
 
         column.addView(label("Frame rate"));
         fps = new Spinner(this);
@@ -109,6 +162,25 @@ public final class ConnectActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT));
         scroll.setOnApplyWindowInsetsListener(ConnectActivity::pad);
         setContentView(scroll);
+
+        IntentFilter filter = new IntentFilter(ACTION_USB_PERMISSION);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(permission, filter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(permission, filter);
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        unregisterReceiver(permission);
+        super.onDestroy();
+    }
+
+    @Override
+    protected void onPause() {
+        ui.removeCallbacks(usbPoll);
+        super.onPause();
     }
 
     /** Keeps the form clear of the system bars, the cutout and the keyboard. */
@@ -135,6 +207,7 @@ public final class ConnectActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        usbPoll.run();
         List<String> entries = Address.recent(prefs.getString("recent", ""));
         if (address.getText().length() == 0 && !entries.isEmpty()) {
             address.setText(entries.get(0));
@@ -159,16 +232,45 @@ public final class ConnectActivity extends Activity {
             address.setError("Enter a host name or IP address, optionally with :port");
             return;
         }
-        int rate = FPS_CHOICES[Math.max(0, fps.getSelectedItemPosition())];
+        int rate = saveSettings();
         prefs.edit()
                 .putString("recent", Address.remember(prefs.getString("recent", ""), text))
-                .putInt("fps", rate)
-                .putInt("quality", quality.getProgress())
                 .apply();
         startActivity(new Intent(this, DisplayActivity.class)
                 .putExtra(DisplayActivity.EXTRA_HOST, parsed.host)
                 .putExtra(DisplayActivity.EXTRA_PORT, parsed.port)
                 .putExtra(DisplayActivity.EXTRA_FPS, rate)
                 .putExtra(DisplayActivity.EXTRA_QUALITY, quality.getProgress()));
+    }
+
+    /** Stores what the form says and returns the frame rate. */
+    private int saveSettings() {
+        int rate = FPS_CHOICES[Math.max(0, fps.getSelectedItemPosition())];
+        prefs.edit().putInt("fps", rate).putInt("quality", quality.getProgress()).apply();
+        return rate;
+    }
+
+    private void connectUsb() {
+        UsbManager manager = UsbAccessories.manager(this);
+        UsbAccessory accessory = UsbAccessories.find(manager);
+        if (accessory == null) {
+            return;
+        }
+        if (manager.hasPermission(accessory)) {
+            startUsb();
+            return;
+        }
+        // Mutable: the system adds the answer to the intent, which names this app.
+        PendingIntent answer = PendingIntent.getBroadcast(this, 0,
+                new Intent(ACTION_USB_PERMISSION).setPackage(getPackageName()),
+                Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0);
+        manager.requestPermission(accessory, answer);
+    }
+
+    private void startUsb() {
+        if (!DisplayActivity.sessionRunning()) {
+            saveSettings();
+            startActivity(usbSession(this));
+        }
     }
 }

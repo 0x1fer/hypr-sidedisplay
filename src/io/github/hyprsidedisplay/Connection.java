@@ -1,21 +1,16 @@
 package io.github.hyprsidedisplay;
 
-import java.io.BufferedInputStream;
 import java.io.DataInputStream;
 import java.io.EOFException;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
-import java.net.InetAddress;
-import java.net.InetSocketAddress;
-import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-/** One TCP connection with a reader thread and a writer thread. All methods are thread safe. */
+/** One session with a reader thread and a writer thread. All methods are thread safe. */
 final class Connection {
-    private static final int CONNECT_TIMEOUT_MS = 8000;
-    private static final int IDLE_TIMEOUT_MS = 20000;
     private static final int FLUSH_TIMEOUT_MS = 500;
 
     /** All callbacks run on the reader thread. */
@@ -26,31 +21,42 @@ final class Connection {
 
         void onFrame(Protocol.Frame frame, byte[] payload, int wireBytes, long receivedNanos);
 
+        /** PCM of an AUDIO message. Must not block. */
+        default void onAudio(byte[] pcm) {
+        }
+
+        default void onAudioRefused() {
+        }
+
         /** Called exactly once. {@code error} is null after a local {@link #close}. */
         void onClosed(String error);
     }
 
-    private final String host;
-    private final int port;
+    private final Transport transport;
     private final Listener listener;
     private final SendQueue queue = new SendQueue();
     private final AtomicBoolean closing = new AtomicBoolean();
-    private volatile Socket socket;
     private volatile Thread writer;
     private volatile String error;
 
+    /** A session over TCP. */
     Connection(String host, int port, byte[] identification, Listener listener) {
-        this.host = host;
-        this.port = port;
+        this(new TcpTransport(host, port), identification, listener);
+    }
+
+    Connection(Transport transport, byte[] identification, Listener listener) {
+        this.transport = transport;
         this.listener = listener;
-        queue.offer(identification, SendQueue.CRITICAL);
+        for (byte[] message : transport.greeting(identification)) {
+            queue.offer(message, SendQueue.CRITICAL);
+        }
     }
 
     void start() {
         new Thread(this::read, "sidedisplay-read").start();
     }
 
-    /** Never blocks on the network. */
+    /** Never blocks on the link. */
     void send(byte[] message, int key) {
         if (!queue.offer(message, key)) {
             fail("The computer stopped reading data");
@@ -71,7 +77,7 @@ final class Connection {
             return;
         }
         queue.close(Protocol.disconnect(reason));
-        closeSocketLater(writer);
+        closeLater(writer);
     }
 
     private void fail(String message) {
@@ -80,11 +86,11 @@ final class Connection {
         }
         error = message;
         queue.close(null);
-        closeSocketLater(null);
+        closeLater(null);
     }
 
-    /** Socket calls stay off the caller, which may be the UI thread. */
-    private void closeSocketLater(Thread flush) {
+    /** Closing stays off the caller, which may be the UI thread. */
+    private void closeLater(Thread flush) {
         Thread closer = new Thread(() -> {
             try {
                 if (flush != null) {
@@ -93,46 +99,29 @@ final class Connection {
             } catch (InterruptedException ignored) {
                 // close immediately
             }
-            Socket s = socket;
-            if (s != null) {
-                try {
-                    s.shutdownOutput();
-                } catch (IOException ignored) {
-                    // not connected or already broken
-                }
-                closeQuietly(s);
-            }
+            transport.close();
         }, "sidedisplay-close");
         closer.start();
-    }
-
-    private static void closeQuietly(Socket s) {
-        try {
-            s.close();
-        } catch (IOException ignored) {
-            // nothing left to do
-        }
     }
 
     private void read() {
         boolean connected = false;
         try {
-            Socket s = connect();
+            transport.open();
             connected = true;
-            s.setTcpNoDelay(true);
-            s.setSoTimeout(IDLE_TIMEOUT_MS);
-            OutputStream out = s.getOutputStream();
+            InputStream in = transport.input();
+            OutputStream out = transport.output();
             Thread w = new Thread(() -> write(out), "sidedisplay-write");
             writer = w;
             w.start();
             listener.onConnected();
-            receive(new DataInputStream(new BufferedInputStream(s.getInputStream(), 1 << 16)));
+            receive(new DataInputStream(in));
         } catch (SocketTimeoutException e) {
             fail(connected ? "No data from the computer for 20 seconds" : "Connection timed out");
         } catch (EOFException e) {
             fail("The computer closed the connection");
         } catch (UnknownHostException e) {
-            fail("Unknown host: " + host);
+            fail("Unknown host: " + e.getMessage());
         } catch (Protocol.ProtocolException e) {
             fail("Bad data from the computer: " + e.getMessage());
         } catch (IOException e) {
@@ -143,33 +132,6 @@ final class Connection {
             queue.close(null);
             listener.onClosed(error);
         }
-    }
-
-    /** Tries every address of the host within one overall timeout. */
-    private Socket connect() throws IOException {
-        InetAddress[] addresses = InetAddress.getAllByName(host);
-        long deadline = System.nanoTime() + CONNECT_TIMEOUT_MS * 1_000_000L;
-        IOException last = new SocketTimeoutException();
-        for (int i = 0; i < addresses.length; i++) {
-            int left = (int) ((deadline - System.nanoTime()) / 1_000_000L);
-            if (left <= 0) {
-                break;
-            }
-            Socket s = new Socket();
-            socket = s;
-            if (closing.get()) {
-                closeQuietly(s);
-                throw new IOException("Closed");
-            }
-            try {
-                s.connect(new InetSocketAddress(addresses[i], port), left / (addresses.length - i) + 1);
-                return s;
-            } catch (IOException e) {
-                closeQuietly(s);
-                last = e;
-            }
-        }
-        throw last;
     }
 
     private void receive(DataInputStream in) throws IOException {
@@ -192,6 +154,15 @@ final class Connection {
                     in.readFully(payload);
                     listener.onFrame(frame, payload, Protocol.HEADER_SIZE + payload.length,
                             System.nanoTime());
+                    break;
+                case Protocol.AUDIO:
+                    if (header.payloadLength > 0) {
+                        byte[] pcm = new byte[header.payloadLength];
+                        in.readFully(pcm);
+                        listener.onAudio(pcm);
+                    } else if (header.arg8 == 1) {
+                        listener.onAudioRefused();
+                    }
                     break;
                 case Protocol.DISCONNECT:
                     fail("The computer ended the session (reason " + header.arg8 + ")");

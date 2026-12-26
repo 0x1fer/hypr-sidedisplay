@@ -1,6 +1,10 @@
 package io.github.hyprsidedisplay;
 
 import java.io.DataInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.lang.ref.WeakReference;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -8,8 +12,13 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
 /** Plain Java tests with their own runner. */
@@ -41,7 +50,29 @@ public final class Tests {
         run("touch cancel", Tests::touchCancel);
         run("pen", Tests::pen);
         run("viewport", Tests::viewport);
+        run("pen tilt and flags", Tests::penData);
+        run("pen extension", Tests::penExtension);
+        run("pen leaving", Tests::penLeaving);
+        run("keys", Tests::keys);
+        run("text to keys", Tests::textKeys);
+        run("paced keys", Tests::pacedKeys);
+        run("soft keyboard buffer", Tests::textMirror);
+        run("audio buffer", Tests::audioBuffer);
+        run("audio switch", Tests::soundSwitch);
+        run("audio messages", Tests::audioMessages);
         run("connection", Tests::connection);
+        run("usb greeting and close", Tests::usbSession);
+        run("usb read boundaries", Tests::usbBoundaries);
+        run("usb short reads", Tests::usbShortReads);
+        run("usb next session", Tests::usbNextSession);
+        run("usb leftovers", Tests::usbLeftovers);
+        run("usb before visibility", Tests::usbBeforeVisibility);
+        run("usb refused", Tests::usbRefused);
+        run("usb header of the old session", Tests::usbOldHeader);
+        run("usb stuck writer", Tests::usbStuckWriter);
+        run("usb watchdog", Tests::usbWatchdog);
+        run("usb blocked write", Tests::usbBlockedWrite);
+        run("usb unplugged", Tests::usbUnplugged);
         System.out.println(checks + " checks, " + failures + " failures");
         System.exit(failures == 0 ? 0 : 1);
     }
@@ -94,6 +125,12 @@ public final class Tests {
         eq(guid, new String(m, 128, 76, StandardCharsets.UTF_16LE));
         eq((short) 0, b.getShort(128 + 76));
         eq("Tab\0", new String(m, 128 + 78, 8, StandardCharsets.UTF_16LE));
+        eq("HSD1", new String(m, 120, 4, StandardCharsets.US_ASCII));
+        eq(3, b.getInt(124));
+        ByteBuffer bare = le(Protocol.headerOnly(m));
+        eq(0, bare.getInt(4));
+        eq(0, bare.getInt(120));
+        eq(0, bare.getInt(124));
         byte[] big = Protocol.identification(2, 2, 60, 1, guid, "x".repeat(500));
         eq(128 + 334, big.length);
         eq((short) 0, le(big).getShort(128 + 334 - 2));
@@ -127,7 +164,8 @@ public final class Tests {
         eq((short) 1, t.getShort(44));
         eq((short) 5, t.getShort(46));
 
-        ByteBuffer p = le(Protocol.pen(100, 50, 10, 20, 0.5f, true, false));
+        ByteBuffer p = le(Protocol.pen(100, 50, 10, 20, 0.5f, true, false,
+                -30f, 45f, 5));
         eq(13, p.getInt(0));
         eq(100, p.getInt(8));
         eq(50, p.getInt(12));
@@ -136,6 +174,19 @@ public final class Tests {
         eq(0.5f, p.getFloat(32));
         eq((byte) 1, p.get(36));
         eq((byte) 0, p.get(39));
+        eq(-30f, p.getFloat(40));
+        eq(45f, p.getFloat(44));
+        eq(5, p.getInt(48));
+
+        ByteBuffer k = le(Protocol.key(29, 0x131, 2));
+        eq(11, k.getInt(0));
+        eq(0, k.getInt(4));
+        eq(29, k.getInt(8));
+        eq(0x131, k.getInt(12));
+        eq(2, k.getInt(16));
+        eq(14, le(Protocol.audio(true)).getInt(0));
+        eq(1, le(Protocol.audio(true)).getInt(8));
+        eq(0, le(Protocol.audio(false)).getInt(8));
     }
 
     private static byte[] header(int type, int length) {
@@ -462,11 +513,26 @@ public final class Tests {
                     s.append(' ').append(b.getShort(at + 10)).append(':').append(b.getShort(at + 8))
                             .append('@').append(b.getInt(at)).append(',').append(b.getInt(at + 4));
                 }
+            } else if (b.getInt(0) == Protocol.INPUT_KEYBOARD) {
+                int flags = b.getInt(16);
+                if (flags == Protocol.KEY_CHARACTER) {
+                    s.append("C ").append(Character.toChars(b.getInt(12)));
+                } else {
+                    s.append(flags == Protocol.KEY_DOWN ? "D " : flags == Protocol.KEY_UP ? "U "
+                            : "K ").append(b.getInt(8));
+                }
             } else {
                 s.append("P ").append((int) b.getFloat(16)).append(',')
                         .append((int) b.getFloat(20)).append(' ').append(b.getFloat(32))
                         .append(b.get(36) == 1 ? " contact" : "")
                         .append(b.get(39) == 1 ? " hover" : "");
+                if (b.getFloat(40) != 0 || b.getFloat(44) != 0) {
+                    s.append(" tilt ").append(Math.round(b.getFloat(40))).append(',')
+                            .append(Math.round(b.getFloat(44)));
+                }
+                if (b.getInt(48) != 0) {
+                    s.append(" flags ").append(b.getInt(48));
+                }
             }
             messages.add(s.toString());
             keys.add(key);
@@ -672,6 +738,848 @@ public final class Tests {
             }
             eq(true, closed.await(5, TimeUnit.SECONDS));
             eq(List.of("visible true", "frame 3", "closed null"), events);
+        }
+    }
+
+    private static int degrees(float value) {
+        return Math.round(value);
+    }
+
+    private static void penData() {
+        float t = (float) Math.toRadians(30);
+        float quarter = (float) (Math.PI / 2);
+        // The orientation is where the tip points; the pen leans the other way.
+        eq(30, degrees(PenData.tiltX(t, -quarter)));      // tip left: leans right
+        eq(0, degrees(PenData.tiltY(t, -quarter)));
+        eq(-30, degrees(PenData.tiltX(t, quarter)));
+        eq(0, degrees(PenData.tiltX(t, 0)));              // tip up: leans to the bottom
+        eq(30, degrees(PenData.tiltY(t, 0)));
+        eq(-30, degrees(PenData.tiltY(t, (float) Math.PI)));
+        eq(true, PenData.tiltX(t, -quarter / 2) > 0 && PenData.tiltY(t, -quarter / 2) > 0);
+        eq(90, degrees(PenData.tiltY(quarter, 0)));
+        eq(0f, PenData.tiltX(0, 1));
+        eq(0f, PenData.tiltY(Float.NaN, 0));
+        eq(0f, PenData.tiltY(t, Float.NaN));
+        eq(0f, PenData.tiltX(t, Float.POSITIVE_INFINITY));
+        eq(0, PenData.flags(false, 1));                   // the primary mouse button
+        eq(1, PenData.flags(true, 0));
+        eq(2, PenData.flags(false, PenData.STYLUS_PRIMARY));
+        eq(7, PenData.flags(true, PenData.STYLUS_PRIMARY | PenData.STYLUS_SECONDARY));
+    }
+
+    private static InputMapper.Event penEvent(int action, int flags, int x, int y) {
+        return new InputMapper.Event(action, 0, new int[] {0}, new boolean[] {true}, flags,
+                new InputMapper.Sample(7, new float[] {x}, new float[] {y}, new float[] {0.5f},
+                        new float[] {10}, new float[] {-20}));
+    }
+
+    private static void penExtension() {
+        Log log = new Log();
+        InputMapper m = mapper(log);
+        m.handle(penEvent(InputMapper.DOWN, PenData.ERASER, 1, 2));
+        eq(List.of("P 1,2 0.0 hover tilt 10,-20 flags 1", "P 1,2 0.5 contact tilt 10,-20 flags 1"),
+                log.take());
+        m.handle(penEvent(InputMapper.MOVE, 3, 3, 4));
+        eq(0x203, log.keys.get(0)); // not merged with moves of other flags
+        log.take();
+        m.handle(penEvent(InputMapper.BUTTON_RELEASE, 1, 3, 4));
+        eq(SendQueue.CRITICAL, log.keys.get(0));
+        eq(List.of("P 3,4 0.5 contact tilt 10,-20 flags 1"), log.take());
+        m.handle(penEvent(InputMapper.MOVE, 3, 3, 4));
+        log.take();
+        m.releaseAll(); // the buttons are released with the lift
+        eq(List.of("P 3,4 0.0 tilt 10,-20 flags 1"), log.take());
+
+        m.handle(penEvent(InputMapper.HOVER_MOVE, 0, 5, 5));
+        log.take();
+        m.handle(penEvent(InputMapper.BUTTON_PRESS, 4, 5, 5));
+        eq(List.of("P 5,5 0.0 hover tilt 10,-20 flags 4"), log.take());
+    }
+
+    private static void penLeaving() {
+        Log log = new Log();
+        InputMapper m = mapper(log);
+        // Android ends the hover right before a touch: that is no departure.
+        m.handle(penEvent(InputMapper.HOVER_ENTER, 0, 1, 1));
+        m.handle(penEvent(InputMapper.HOVER_EXIT, 0, 1, 1));
+        eq(true, m.leavePending());
+        m.handle(penEvent(InputMapper.DOWN, 0, 1, 1));
+        eq(false, m.leavePending());
+        log.take();
+        m.penLeft();
+        eq(List.of(), log.take());
+
+        m.handle(penEvent(InputMapper.UP, 0, 1, 1));
+        m.handle(penEvent(InputMapper.HOVER_ENTER, 2, 1, 1));
+        log.take();
+        m.handle(penEvent(InputMapper.HOVER_EXIT, 2, 1, 1));
+        eq(List.of(), log.take());
+        eq(true, m.startsLeaveTimer());
+        // A finger does not put the timer off.
+        m.handle(event(InputMapper.DOWN, 0, new int[] {1, 0, 5, 5}));
+        eq(false, m.startsLeaveTimer());
+        m.handle(event(InputMapper.MOVE, 0, new int[] {1, 0, 6, 6}));
+        eq(false, m.startsLeaveTimer());
+        eq(true, m.leavePending());
+        m.handle(event(InputMapper.UP, 0, new int[] {1, 0, 6, 6}));
+        log.take();
+        m.penLeft();
+        eq(SendQueue.CRITICAL, log.keys.get(0));
+        eq(List.of("P 1,1 0.0 tilt 10,-20 flags 8"), log.take());
+        m.penLeft();
+        m.releaseAll();
+        eq(List.of(), log.take());
+
+        m.handle(penEvent(InputMapper.HOVER_ENTER, PenData.ERASER, 2, 2));
+        log.take();
+        m.releaseAll();
+        eq(List.of("P 2,2 0.0 tilt 10,-20 flags 9"), log.take());
+    }
+
+    /** No pacing: every message is sent at once. */
+    private static KeyState unpaced(Log log) {
+        return new KeyState(log, (task, millis) -> { }, () -> { }, Integer.MAX_VALUE);
+    }
+
+    private static void keys() {
+        Log log = new Log();
+        KeyState k = unpaced(log);
+        k.down(113, 0, 0);
+        k.down(31, 'c', 0);
+        k.down(31, 'c', 1);
+        eq(SendQueue.CRITICAL, log.keys.get(0));
+        eq(List.of("D 113", "D 31", "D 31"), log.take());
+        k.up(31);
+        k.up(31);
+        k.up(32); // never pressed
+        eq(List.of("U 31"), log.take());
+        k.down(32, 'd', 0);
+        log.take();
+        k.releaseAll(); // the modifier last
+        eq(List.of("U 32", "U 113"), log.take());
+        k.releaseAll();
+        k.down(32, 'd', 3); // still repeating after the release
+        k.up(32);
+        eq(List.of(), log.take());
+
+        for (int system : new int[] {3, 4, 24, 25, 26, 164, 187}) {
+            eq(false, KeyState.forwardable(system));
+        }
+        for (int key : new int[] {7, 29, 54, 57, 61, 62, 66, 67, 111, 113, 131, 160}) {
+            eq(true, KeyState.forwardable(key));
+        }
+    }
+
+    private static void textKeys() {
+        Log log = new Log();
+        KeyState k = unpaced(log);
+        k.type("\u011f\u0130\ud83d\ude00\n\t\r\u0007");
+        eq(List.of("C \u011f", "C \u0130", "C \ud83d\ude00", "K 66", "K 61"), log.take());
+        k.type("\ud83d"); // half a surrogate pair
+        eq(List.of(), log.take());
+        k.type("x".repeat(1500)); // nothing is cut off
+        eq(1500, log.take().size());
+    }
+
+    private static void pacedKeys() {
+        Log log = new Log();
+        List<Runnable> timer = new ArrayList<>();
+        int[] refused = {0};
+        KeyState k = new KeyState(log, (task, millis) -> timer.add(task), () -> refused[0]++);
+        String text = "abcdefghij".repeat(150);
+        eq(true, k.type(text));
+        k.down(113, 0, 0); // pressed meanwhile: after the text
+        k.down(113, 0, 1); // a repeat does not pile up
+        k.up(113);
+        List<String> all = new ArrayList<>();
+        while (true) {
+            List<String> burst = log.take();
+            eq(true, burst.size() <= KeyState.BURST);
+            all.addAll(burst);
+            if (timer.isEmpty()) {
+                break;
+            }
+            timer.remove(0).run();
+        }
+        eq(1502, all.size());
+        for (int i = 0; i < text.length(); i++) {
+            eq("C " + text.charAt(i), all.get(i));
+        }
+        eq(List.of("D 113", "U 113"), all.subList(1500, 1502));
+
+        // The end of the session: what waits is dropped, what is down is released at once.
+        k.down(113, 0, 0);
+        k.type(text);
+        log.take();
+        k.cancel();
+        eq(List.of("U 113"), log.take());
+        while (!timer.isEmpty()) {
+            timer.remove(0).run();
+        }
+        eq(List.of(), log.take());
+
+        eq(false, k.type("x".repeat(KeyState.MAX_PENDING + 1)));
+        eq(1, refused[0]);
+        eq(List.of(), log.take());
+        TextMirror m = new TextMirror(k);
+        eq(false, m.update("x".repeat(KeyState.MAX_PENDING + 1)));
+        eq(true, m.update("x".repeat(KeyState.MAX_PENDING + 1))); // not offered again
+        eq(2, refused[0]);
+    }
+
+    private static void textMirror() {
+        Log log = new Log();
+        TextMirror m = new TextMirror(unpaced(log));
+        m.update("g");
+        m.update("ge");
+        m.update("ge"); // committing the composed text
+        eq(List.of("C g", "C e"), log.take());
+        m.update("g\u00f6");
+        eq(List.of("K 67", "C \u00f6"), log.take());
+        m.update("g\u00f6 ");
+        m.update("g\u00f6");
+        eq(List.of("C  ", "K 67"), log.take());
+        m.update("");
+        eq(List.of("K 67", "K 67"), log.take());
+
+        // One Backspace for a joined emoji, a skin tone and a flag.
+        String family = "\ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67";
+        String thumb = "\ud83d\udc4d\ud83c\udffd";
+        String flag = "\ud83c\uddf9\ud83c\uddf7";
+        m.update(family + thumb + flag);
+        log.take();
+        m.update(family + thumb);
+        m.update(family);
+        m.update("");
+        eq(List.of("K 67", "K 67", "K 67"), log.take());
+        // A change inside a cluster retypes the whole of it.
+        m.update("a" + thumb);
+        log.take();
+        m.update("a\ud83d\udc4d");
+        eq(List.of("K 67", "C \ud83d\udc4d"), log.take());
+        eq(1, TextMirror.lastClusterStart("a" + family));
+        eq(0, TextMirror.lastClusterStart(""));
+
+        m.adopt("abc");
+        m.update("abcd");
+        eq(List.of("C d"), log.take());
+    }
+
+    private static byte[] level(int frames, int value) {
+        byte[] data = new byte[frames * 4];
+        ByteBuffer b = le(data);
+        for (int i = 0; i < frames * 2; i++) {
+            b.putShort((short) value);
+        }
+        return data;
+    }
+
+    private static int at(byte[] data, int frame) {
+        return le(data).getShort(frame * 4);
+    }
+
+    private static void audioBuffer() {
+        int chunk = 480 * 4;
+        AudioBuffer a = new AudioBuffer(2 * chunk, 6 * chunk);
+        byte[] out = new byte[chunk];
+        a.offer(level(480, 1000));
+        a.read(out); // still collecting
+        eq(0, at(out, 479));
+        a.offer(level(480, 1000));
+        a.read(out);
+        eq(true, at(out, 0) > 0 && at(out, 0) < 20); // faded in
+        eq(1000, at(out, 479));
+        a.read(out);
+        eq(1000, at(out, 0));
+        a.read(out); // empty: faded out, not cut off
+        eq(true, at(out, 0) > 980);
+        eq(0, at(out, 479));
+
+        // Too much: the oldest goes, down to the start level.
+        for (int i = 1; i <= 7; i++) {
+            a.offer(level(480, i * 100));
+        }
+        eq(2 * chunk, a.size());
+        a.read(out);
+        eq(600, at(out, 479));
+        a.read(out);
+        eq(700, at(out, 479));
+
+        // One message larger than the whole buffer.
+        a.offer(level(480 * 20, 5));
+        eq(6 * chunk, a.size());
+
+        // A short sound plays after a while, and its end is faded.
+        a = new AudioBuffer(2 * chunk, 6 * chunk);
+        a.offer(level(400, 1000));
+        for (int i = 0; i < 4; i++) {
+            a.read(out);
+            eq(0, at(out, 479));
+        }
+        a.read(out);
+        eq(1000, at(out, 399));
+        eq(true, at(out, 400) > 980 && at(out, 400) < 1000);
+        eq(0, a.size());
+
+        // Empty and odd sized data; the ring wraps around.
+        a = new AudioBuffer(4, 16);
+        a.offer(new byte[0]);
+        a.offer(new byte[3]);
+        eq(0, a.size());
+        a.offer(new byte[7]);
+        eq(4, a.size());
+        byte[] small = new byte[8];
+        for (int i = 0; i < 20; i++) {
+            a.offer(level(3, -7));
+            a.read(small);
+        }
+        eq(true, a.size() <= 16);
+
+        eq(40 * 192, AudioBuffer.forOutput(20 * 192).start());
+        eq(20 * 192, AudioBuffer.forOutput(200 * 192).start());
+    }
+
+    private static void soundSwitch() {
+        List<String> calls = new ArrayList<>();
+        SoundSwitch s = new SoundSwitch(new SoundSwitch.Output() {
+            @Override
+            public void start() {
+                calls.add("start");
+            }
+
+            @Override
+            public void stop(boolean tellComputer) {
+                calls.add("stop " + tellComputer);
+            }
+        });
+        s.foreground(true);
+        s.foreground(false);
+        s.foreground(true);
+        eq(List.of(), calls); // off to begin with
+        s.set(true);
+        s.foreground(false);
+        s.foreground(true);
+        s.set(false);
+        eq(List.of("start", "stop true", "start", "stop true"), calls);
+        calls.clear();
+        s.foreground(false);
+        s.foreground(true);
+        eq(List.of(), calls);
+        s.set(true);
+        eq(true, s.refused());
+        eq(false, s.wanted());
+        eq(false, s.refused());
+        s.foreground(false);
+        s.foreground(true);
+        eq(List.of("start", "stop false"), calls);
+    }
+
+    private static void audioMessages() throws Exception {
+        eq(false, rejects(() -> Protocol.parseHeader(header(14, 1921))));
+        eq(true, rejects(() -> Protocol.parseHeader(header(14, Protocol.MAX_AUDIO_PAYLOAD + 1))));
+
+        Driver driver = new Driver();
+        Host host = new Host();
+        Viewer viewer = new Viewer(new UsbLink(driver, host, () -> { }));
+        expectGreeting(host);
+        driver.send(visibility());
+        eq("visible true", viewer.next());
+        for (int length : new int[] {1920, 3}) {
+            byte[] h = header(14, length);
+            driver.send(h);
+            driver.send(pattern(length));
+            eq("audio " + length, viewer.next());
+        }
+        driver.send(header(14, 0)); // empty, not a refusal
+        byte[] refusal = header(14, 0);
+        le(refusal).putInt(8, 1);
+        driver.send(refusal);
+        eq("refused", viewer.next());
+        driver.sendFrame(pattern(10));
+        eq("frame 10", viewer.next());
+        viewer.connection.close(0);
+        eq("8/0", host.next()); // nothing was acknowledged
+    }
+
+    /**
+     * The accessory driver: a read takes whole 512 byte packets of the current transfer and
+     * drops what does not fit into the caller's buffer.
+     */
+    private static final class Driver extends InputStream {
+        private final LinkedBlockingQueue<Object> transfers = new LinkedBlockingQueue<>();
+        final List<Integer> requests = Collections.synchronizedList(new ArrayList<>());
+        /** Cuts reads short without losing anything. */
+        volatile int maxPerRead = Integer.MAX_VALUE;
+        private byte[] current;
+        private int at;
+
+        void send(byte[] transfer) {
+            transfers.add(transfer);
+        }
+
+        /** Header and payload as separate transfers, like the server. */
+        void sendFrame(byte[] payload) {
+            byte[] h = frame(2, 2);
+            le(h).putInt(4, payload.length);
+            send(h);
+            send(payload);
+        }
+
+        void unplug() {
+            transfers.add(new IOException("ENODEV"));
+        }
+
+        @Override
+        public int read() throws IOException {
+            throw new IOException("single bytes are never asked for");
+        }
+
+        @Override
+        public int read(byte[] data, int offset, int length) throws IOException {
+            requests.add(length);
+            if (current == null) {
+                try {
+                    Object next = transfers.take();
+                    if (next instanceof IOException) {
+                        throw (IOException) next;
+                    }
+                    current = (byte[]) next;
+                    at = 0;
+                } catch (InterruptedException e) {
+                    throw new IOException(e);
+                }
+            }
+            int received = Math.min(current.length - at, (length + 511) / 512 * 512);
+            int n = Math.min(received, length);
+            if (n > maxPerRead) {
+                n = maxPerRead;
+                received = n;
+            }
+            System.arraycopy(current, at, data, offset, n);
+            at += received;
+            if (at == current.length) {
+                current = null;
+            }
+            return n;
+        }
+    }
+
+    /** Records every write call. */
+    private static final class Host extends OutputStream {
+        private final LinkedBlockingQueue<byte[]> writes = new LinkedBlockingQueue<>();
+        /** While set and not counted down, writes block. */
+        volatile CountDownLatch stall;
+        final CountDownLatch writing = new CountDownLatch(1);
+        final Set<Thread> threads = ConcurrentHashMap.newKeySet();
+
+        @Override
+        public void write(int b) throws IOException {
+            throw new IOException("single bytes are never written");
+        }
+
+        @Override
+        public void write(byte[] data, int offset, int length) throws IOException {
+            threads.add(Thread.currentThread());
+            writing.countDown();
+            CountDownLatch wait = stall;
+            if (wait != null) {
+                try {
+                    wait.await();
+                } catch (InterruptedException e) {
+                    throw new IOException(e);
+                }
+            }
+            writes.add(Arrays.copyOfRange(data, offset, offset + length));
+        }
+
+        /** The next write: "type/payload length" of a header, else "bytes n". */
+        String next() throws InterruptedException {
+            byte[] w = writes.poll(5, TimeUnit.SECONDS);
+            if (w == null) {
+                return "nothing";
+            }
+            return w.length == 128 ? le(w).getInt(0) + "/" + le(w).getInt(4) : "bytes " + w.length;
+        }
+    }
+
+    /** A USB session that records what it receives. */
+    private static final class Viewer implements Connection.Listener {
+        private final LinkedBlockingQueue<String> events = new LinkedBlockingQueue<>();
+        final LinkedBlockingQueue<byte[]> payloads = new LinkedBlockingQueue<>();
+        private final CountDownLatch connected = new CountDownLatch(1);
+        final Connection connection;
+
+        Viewer(UsbLink link, int idleMillis) throws InterruptedException {
+            this(new UsbTransport(() -> link, idleMillis));
+        }
+
+        Viewer(UsbLink link, int idleMillis, int graceMillis) throws InterruptedException {
+            this(new UsbTransport(() -> link, idleMillis, graceMillis));
+        }
+
+        private Viewer(UsbTransport transport) throws InterruptedException {
+            connection = new Connection(transport,
+                    Protocol.identification(2, 2, 60, 70, "g", "m"), this);
+            connection.start();
+            eq(true, connected.await(5, TimeUnit.SECONDS));
+        }
+
+        Viewer(UsbLink link) throws InterruptedException {
+            this(link, 5000);
+        }
+
+        @Override
+        public void onConnected() {
+            connected.countDown();
+        }
+
+        @Override
+        public void onVisibility(boolean visible) {
+            events.add("visible " + visible);
+        }
+
+        @Override
+        public void onFrame(Protocol.Frame f, byte[] payload, int bytes, long at) {
+            payloads.add(payload);
+            events.add("frame " + payload.length);
+        }
+
+        @Override
+        public void onAudio(byte[] pcm) {
+            events.add("audio " + pcm.length);
+        }
+
+        @Override
+        public void onAudioRefused() {
+            events.add("refused");
+        }
+
+        @Override
+        public void onClosed(String error) {
+            events.add("closed " + error);
+        }
+
+        String next() throws InterruptedException {
+            String event = events.poll(5, TimeUnit.SECONDS);
+            return event == null ? "nothing" : event;
+        }
+    }
+
+    private static byte[] visibility() {
+        byte[] h = header(3, 0);
+        le(h).putInt(8, 1);
+        return h;
+    }
+
+    private static byte[] pattern(int size) {
+        byte[] data = new byte[size];
+        for (int i = 0; i < size; i++) {
+            data[i] = (byte) (i * 31 + i / 251);
+        }
+        return data;
+    }
+
+    private static void expectGreeting(Host host) throws InterruptedException {
+        eq("0/0", host.next());
+        eq("0/334", host.next());
+        eq("bytes 334", host.next());
+    }
+
+    private static void usbSession() throws Exception {
+        Driver driver = new Driver();
+        Host host = new Host();
+        UsbLink link = new UsbLink(driver, host, () -> { });
+        Viewer viewer = new Viewer(link);
+        expectGreeting(host);
+        byte[] ping = header(1, 0);
+        le(ping).putInt(12, 1);
+        driver.send(ping);
+        eq("1/0", host.next());
+        driver.send(visibility());
+        eq("visible true", viewer.next());
+        viewer.connection.close(0);
+        eq("8/0", host.next());
+        eq("closed null", viewer.next()); // although the driver is still being read
+        eq(false, link.isDead());
+    }
+
+    private static void usbBoundaries() throws Exception {
+        Driver driver = new Driver();
+        UsbLink link = new UsbLink(driver, new Host(), () -> { });
+        Viewer viewer = new Viewer(link);
+        driver.send(visibility());
+        eq("visible true", viewer.next());
+        List<Integer> expected = new ArrayList<>();
+        expected.add(128);
+        for (int size : new int[] {1, 511, 512, 513, 1024, 16383, 16384, 16385, 32768, 49152,
+                100000}) {
+            driver.sendFrame(pattern(size));
+            eq("frame " + size, viewer.next());
+            eq(true, Arrays.equals(pattern(size), viewer.payloads.take()));
+            expected.add(128);
+            for (int left = size; left > 0; left -= 16384) {
+                expected.add(Math.min(left, 16384));
+            }
+        }
+        expected.add(128); // waiting for the next header
+        for (int i = 0; i < 500 && driver.requests.size() < expected.size(); i++) {
+            Thread.sleep(10);
+        }
+        eq(expected, new ArrayList<>(driver.requests));
+        viewer.connection.close(0);
+    }
+
+    private static void usbShortReads() throws Exception {
+        Driver driver = new Driver();
+        driver.maxPerRead = 50;
+        UsbLink link = new UsbLink(driver, new Host(), () -> { });
+        Viewer viewer = new Viewer(link);
+        driver.send(visibility());
+        driver.sendFrame(pattern(1000));
+        driver.sendFrame(pattern(7));
+        eq("visible true", viewer.next());
+        eq("frame 1000", viewer.next());
+        eq(true, Arrays.equals(pattern(1000), viewer.payloads.take()));
+        eq("frame 7", viewer.next());
+        viewer.connection.close(0);
+    }
+
+    private static void usbNextSession() throws Exception {
+        Driver driver = new Driver();
+        Host host = new Host();
+        UsbLink link = new UsbLink(driver, host, () -> { });
+        Viewer first = new Viewer(link);
+        expectGreeting(host);
+        first.connection.close(0);
+        eq("8/0", host.next());
+        eq("closed null", first.next());
+
+        Viewer second = new Viewer(link);
+        expectGreeting(host);
+        driver.send(visibility());
+        driver.sendFrame(pattern(20000));
+        eq("visible true", second.next());
+        eq("frame 20000", second.next());
+        eq("nothing left", first.events.isEmpty() ? "nothing left" : first.next());
+        second.connection.close(0);
+    }
+
+    /** A message cut off in one session must not swallow the next one's. */
+    private static void usbLeftovers() throws Exception {
+        Driver driver = new Driver();
+        UsbLink link = new UsbLink(driver, new Host(), () -> { });
+        Viewer first = new Viewer(link);
+        driver.send(visibility());
+        eq("visible true", first.next());
+        byte[] cut = frame(2, 2);
+        le(cut).putInt(4, 100000);
+        driver.send(cut);
+        driver.send(pattern(16384));
+        // Until the link waits inside the payload, in its fourth read.
+        for (int i = 0; i < 500 && driver.requests.size() < 4; i++) {
+            Thread.sleep(10);
+        }
+        first.connection.close(0);
+        eq("closed null", first.next());
+
+        Viewer second = new Viewer(link);
+        driver.send(pattern(300));  // ends the transfer: the old message is given up
+        driver.send(pattern(4096)); // not a message
+        driver.sendFrame(pattern(700)); // valid, but the first session's
+        driver.send(header(8, 0));      // and so is this DISCONNECT
+        driver.send(visibility());
+        driver.sendFrame(pattern(600));
+        eq("visible true", second.next());
+        eq("frame 600", second.next());
+
+        // Once a session is under way, bad data is an error.
+        driver.send(header(1, 4));
+        eq("closed Bad data from the computer: Unexpected payload on message type 1",
+                second.next());
+    }
+
+    private static void awaitRequests(Driver driver, int count) throws InterruptedException {
+        for (int i = 0; i < 500 && driver.requests.size() < count; i++) {
+            Thread.sleep(10);
+        }
+        eq(true, driver.requests.size() >= count);
+    }
+
+    private static void usbBeforeVisibility() throws Exception {
+        Driver driver = new Driver();
+        Host host = new Host();
+        UsbLink link = new UsbLink(driver, host, () -> { });
+        Viewer viewer = new Viewer(link, 600);
+        expectGreeting(host);
+        byte[] ping = header(1, 0);
+        le(ping).putInt(12, 1);
+        for (int i = 0; i < 6; i++) { // longer than the silence limit
+            Thread.sleep(200);
+            driver.send(ping);
+            eq("1/0", host.next());
+        }
+        driver.sendFrame(pattern(10)); // still not accepted
+        driver.send(visibility());
+        eq("visible true", viewer.next());
+        viewer.connection.close(0);
+        eq("closed null", viewer.next());
+
+        // Old data is no sign of life.
+        Viewer deaf = new Viewer(link, 500);
+        for (int i = 0; i < 15 && deaf.events.isEmpty(); i++) {
+            driver.sendFrame(pattern(10));
+            Thread.sleep(100);
+        }
+        eq(false, deaf.events.isEmpty());
+        eq("closed No data from the computer for 20 seconds", deaf.next());
+
+        // A cut off message and VISIBILITY right behind it.
+        Viewer next = new Viewer(link);
+        byte[] cut = frame(2, 2);
+        le(cut).putInt(4, 100000);
+        driver.send(cut);
+        driver.send(pattern(16384));
+        driver.send(visibility());
+        eq("visible true", next.next());
+        next.connection.close(0);
+    }
+
+    private static void usbRefused() throws Exception {
+        Driver driver = new Driver();
+        UsbLink link = new UsbLink(driver, new Host(), () -> { });
+        Viewer refused = new Viewer(link, 5000, 300);
+        driver.send(header(8, 0));
+        eq("closed The computer ended the session (reason 0)", refused.next());
+
+        Viewer kept = new Viewer(link, 5000, 300);
+        driver.send(header(8, 0));
+        driver.send(visibility());
+        eq("visible true", kept.next());
+        Thread.sleep(600);
+        driver.sendFrame(pattern(9));
+        eq("frame 9", kept.next());
+        kept.connection.close(0);
+    }
+
+    private static void usbOldHeader() throws Exception {
+        Driver driver = new Driver();
+        UsbLink link = new UsbLink(driver, new Host(), () -> { });
+        Viewer first = new Viewer(link);
+        driver.send(visibility());
+        eq("visible true", first.next());
+        byte[] old = frame(2, 2);
+        le(old).putInt(4, 1000);
+        driver.send(old);
+        awaitRequests(driver, 3); // the header is read, the payload is awaited
+        first.connection.close(0);
+        eq("closed null", first.next());
+        Viewer second = new Viewer(link);
+        driver.send(pattern(1000));
+        driver.send(visibility());
+        driver.sendFrame(pattern(600));
+        eq("visible true", second.next());
+        eq("frame 600", second.next());
+        second.connection.close(0);
+    }
+
+    private static int liveThreads(String name) {
+        int count = 0;
+        for (Thread t : Thread.getAllStackTraces().keySet()) {
+            if (t.isAlive() && t.getName().equals(name)) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    /** A session on a link whose writer is stuck; only a weak reference is kept. */
+    private static WeakReference<Viewer> stuckSession(UsbLink link) throws InterruptedException {
+        Viewer viewer = new Viewer(link);
+        eq("closed Send failed: The computer is not reading from USB."
+                + " Unplug the cable and plug it in again", viewer.next());
+        return new WeakReference<>(viewer);
+    }
+
+    private static void usbStuckWriter() throws Exception {
+        Host host = new Host();
+        CountDownLatch stall = new CountDownLatch(1);
+        host.stall = stall;
+        UsbLink link = new UsbLink(new Driver(), host, () -> { }, 200);
+        Thread.sleep(700); // threads of earlier tests end
+        int before = liveThreads("sidedisplay-write");
+        List<WeakReference<Viewer>> sessions = new ArrayList<>();
+        for (int i = 0; i < 3; i++) {
+            sessions.add(stuckSession(link));
+        }
+        for (int i = 0; i < 500 && liveThreads("sidedisplay-write") > before; i++) {
+            Thread.sleep(10);
+        }
+        eq(true, liveThreads("sidedisplay-write") <= before);
+        eq(1, host.threads.size());
+        for (int i = 0; i < 100 && sessions.stream().anyMatch(r -> r.get() != null); i++) {
+            System.gc();
+            Thread.sleep(10);
+        }
+        eq(true, sessions.stream().allMatch(r -> r.get() == null));
+        stall.countDown();
+        eq("0/0", host.next()); // the message the driver had
+        Viewer after = new Viewer(link);
+        expectGreeting(host); // nothing of the closed sessions comes first
+        after.connection.close(0);
+        eq("8/0", host.next());
+    }
+
+    private static void usbWatchdog() throws Exception {
+        UsbLink link = new UsbLink(new Driver(), new Host(), () -> { });
+        Viewer viewer = new Viewer(link, 200);
+        eq("closed No data from the computer for 20 seconds", viewer.next());
+        eq(false, link.isDead());
+    }
+
+    private static void usbBlockedWrite() throws Exception {
+        Host host = new Host();
+        CountDownLatch stall = new CountDownLatch(1);
+        host.stall = stall;
+        UsbLink link = new UsbLink(new Driver(), host, () -> { });
+        Viewer first = new Viewer(link);
+        eq(true, host.writing.await(5, TimeUnit.SECONDS));
+        long before = System.nanoTime();
+        first.connection.sendAck();
+        first.connection.close(0);
+        eq(true, System.nanoTime() - before < 200_000_000L);
+        eq("closed null", first.next());
+
+        // The old writer is still stuck. What it had queued must not follow the new session.
+        Viewer second = new Viewer(link);
+        stall.countDown();
+        eq("0/0", host.next()); // the write that was stuck
+        expectGreeting(host);
+        second.connection.close(0);
+        eq("8/0", host.next());
+    }
+
+    private static void usbUnplugged() throws Exception {
+        Driver driver = new Driver();
+        CountDownLatch released = new CountDownLatch(1);
+        UsbLink link = new UsbLink(driver, new Host(), released::countDown);
+        Viewer viewer = new Viewer(link);
+        driver.unplug();
+        eq("closed Connection lost: USB failed, was the cable unplugged? (ENODEV)",
+                viewer.next());
+        eq(true, released.await(5, TimeUnit.SECONDS));
+        eq(true, link.isDead());
+        Viewer late = new Viewer(new UsbLink(new Driver(), new Host(), () -> { }));
+        late.connection.close(0);
+        eq("closed null", late.next());
+        eq(true, rejectsAttach(link));
+    }
+
+    private static boolean rejectsAttach(UsbLink link) {
+        try {
+            link.attach(new UsbTransport(() -> link));
+            return false;
+        } catch (IOException e) {
+            return true;
         }
     }
 }

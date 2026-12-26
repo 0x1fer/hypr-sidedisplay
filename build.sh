@@ -13,6 +13,8 @@ if [[ ${1:-} == test ]]; then
     javac --release 17 -Xlint:all -d build/test \
         "$src"/{Protocol,SendQueue,Connection,FrameLedger,InputMapper,Address,Stats}.java \
         "$src"/{ReferenceChain,Heartbeat,StreamControl,Recovery}.java \
+        "$src"/{Transport,TcpTransport,UsbTransport,UsbLink}.java \
+        "$src"/{KeyState,TextMirror,PenData,AudioBuffer,SoundSwitch}.java \
         test/io/github/hyprsidedisplay/*.java
     exec java -cp build/test io.github.hyprsidedisplay.Tests
 fi
@@ -31,11 +33,14 @@ for needed in "$android_jar" "$tools/aapt2" "$tools/d8" "$tools/zipalign" "$tool
     fi
 done
 
-rm -rf build/classes build/dex build/base.apk build/aligned.apk build/hypr-sidedisplay.apk
+rm -rf build/classes build/dex build/res.zip build/base.apk build/aligned.apk \
+    build/hypr-sidedisplay.apk
 mkdir -p build/classes build/dex
 
+"$tools/aapt2" compile --dir res -o build/res.zip
 "$tools/aapt2" link -o build/base.apk -I "$android_jar" --manifest AndroidManifest.xml \
-    --min-sdk-version 29 --target-sdk-version 35 --version-code 1 --version-name 0.1.0
+    --min-sdk-version 29 --target-sdk-version 35 --version-code 1 --version-name 0.1.0 \
+    build/res.zip
 javac --release 17 -classpath "$android_jar" -d build/classes "$src"/*.java
 "$tools/d8" --release --min-api 29 --lib "$android_jar" --output build/dex \
     build/classes/io/github/hyprsidedisplay/*.class
@@ -52,5 +57,5 @@ fi
 "$tools/apksigner" sign --ks "$keystore" --ks-key-alias androiddebugkey \
     --ks-pass pass:android --key-pass pass:android \
     --out build/hypr-sidedisplay.apk build/aligned.apk
-rm build/base.apk build/aligned.apk
+rm build/res.zip build/base.apk build/aligned.apk
 echo "build/hypr-sidedisplay.apk"
